@@ -230,12 +230,12 @@ class BackupTest(unittest.TestCase):
                     __import__('shutil').copyfile(args[-1],args[args.index('--output')+1]);return
                 return real_run([args[0],'--homedir',str(home),'--batch','--pinentry-mode','loopback','--passphrase-fd','0',*args[1:]],input=b'test-only-password\n',stdout=subprocess.DEVNULL,stderr=None,**kw)
             with patch.object(niu,'CFG',old/'config/config.json'),patch.object(niu,'DATA',old/'data'),patch.object(niu,'DB',old/'data/niu.db'),patch.object(niu.subprocess,'run',gpg):
-                niu.secure_dir(niu.CFG.parent);niu.secure_dir(niu.DATA);niu.atomic_write(niu.CFG,json.dumps(C).encode());s=niu.Store(niu.DB);s.set('offset',55);s.set('auth_incident',{'kind':'manual_authorization_required','sent':[42]});s.set('cloud_last_success','2026-01-01');s.set('telegram_arm',{'nonce':'test-private'});s.close();niu.AuthCache(niu.DATA/'auth-cache.json','test').save('old-token',niu.time.time()+300,0,refresh_token='refresh-secret',refresh_expires_at=niu.time.time()+3600)
+                niu.secure_dir(niu.CFG.parent);niu.secure_dir(niu.DATA);niu.atomic_write(niu.CFG,json.dumps(C).encode());s=niu.Store(niu.DB);s.set('offset',55);s.set('auth_incident',{'kind':'manual_authorization_required','sent':[42]});s.set('cloud_last_success','2026-01-01');s.set('telegram_arm',{'nonce':'test-private'});s.set('telegram_control_policy',{'owner':42,'vehicle':'test-private'});s.close();niu.AuthCache(niu.DATA/'auth-cache.json','test').save('old-token',niu.time.time()+300,0,refresh_token='refresh-secret',refresh_expires_at=niu.time.time()+3600)
                 niu.backup(backup)
                 self.assertEqual(backup.stat().st_mode & 0o777,0o600)
                 if actual_gpg:self.assertNotIn(b'telegram_token',backup.read_bytes())
             with patch.object(niu,'CFG',new/'config/config.json'),patch.object(niu,'DATA',new/'data'),patch.object(niu,'DB',new/'data/niu.db'),patch.object(niu.subprocess,'run',gpg):
-                niu.restore(backup);self.assertEqual(niu.read_config(),C);s=niu.Store(niu.DB);self.assertEqual(s.get('offset'),55);self.assertIsNone(s.get('auth_incident'));self.assertIsNone(s.get('cloud_last_success'));self.assertIsNone(s.get('telegram_arm'));s.close();self.assertFalse((niu.DATA/'auth-cache.json').exists())
+                niu.restore(backup);self.assertEqual(niu.read_config(),C);s=niu.Store(niu.DB);self.assertEqual(s.get('offset'),55);self.assertIsNone(s.get('auth_incident'));self.assertIsNone(s.get('cloud_last_success'));self.assertIsNone(s.get('telegram_arm'));self.assertIsNone(s.get('telegram_control_policy'));s.close();self.assertFalse((niu.DATA/'auth-cache.json').exists())
                 with self.assertRaises(ValueError):niu.restore(backup)
 
 
@@ -994,6 +994,93 @@ class TelegramControlTest(unittest.TestCase):
         self.assertIn('data.cmdStatus',api.call_args.args[1]['text'])
         self.assertNotIn('PRIVATE_ID',str(r)+api.call_args.args[1]['text'])
         self.assertEqual(sum('/cmd/creat' in x.args[0] for x in http.call_args_list),1)
+    def enable_menu(self,**changes):
+        p=dict({'owner':42,'binding':'cfg','vehicle':niu.vehicle_digest('vehicle0')},**changes)
+        self.store.set('telegram_control_policy',p);return p
+    @patch('niu.http')
+    def test_menu_default_off_and_groups_rejected(self,http):
+        with patch.object(self.bot,'api'):
+            self.bot.handle(self.cb('begin','seat'))
+            self.enable_menu()
+            self.bot.handle(self.cb('begin','seat',99))
+            self.bot.handle(self.cb('begin','seat',42,'group'))
+        http.assert_not_called();self.assertIsNone(self.store.get('telegram_arm'))
+    @patch('niu.http')
+    def test_menu_selection_only_reads_and_restart_cancels_confirmation(self,http):
+        self.enable_menu()
+        http.side_effect=[self.owner,{'status':0,'data':self.snap(140)['data']}]
+        with patch.object(self.bot,'api'):
+            self.bot.handle(self.cb('begin','seat'))
+        a=self.store.get('telegram_arm')
+        self.assertEqual(a['source'],'menu');self.assertEqual(a['phase'],'confirm');self.assertEqual(http.call_count,2)
+        restarted=niu.Bot(C,self.store,self.auth)
+        with patch.object(restarted,'api'):restarted.handle(self.cb('confirm',a['nonce']))
+        self.assertEqual(http.call_count,2);self.assertIsNone(self.store.get('last_trial'))
+        self.assertIn('开机',str(restarted.menu_for(42)))
+    @patch('niu.http')
+    def test_menu_seat_one_send_and_on_site_resolution_no_vps(self,http):
+        self.enable_menu()
+        http.side_effect=[self.owner,{'status':0,'data':self.snap(140)['data']},self.owner,{'status':0,'data':self.snap(140)['data']},{'status':0}]
+        with patch.object(self.bot,'api') as api:
+            self.bot.handle(self.cb('begin','seat'));a=self.store.get('telegram_arm')
+            self.bot.handle(self.cb('confirm',a['nonce']))
+            self.assertIn('解除未决记录',api.call_args.args[1]['text'])
+            self.bot.handle(self.cb('confirm',a['nonce']))
+            self.bot.handle(self.cb('begin','acc-on')) # unresolved blocks all actions
+            nonce=self.bot.resolve_prompt[1]
+            self.bot.handle(self.cb('resolve',nonce))
+            self.bot.handle(self.cb('resolve',nonce))
+        self.assertEqual(http.call_count,5)
+        self.assertEqual(self.store.get('last_trial')['result'],'manually_resolved')
+        self.assertIsNotNone(self.store.get('telegram_control_policy'))
+    @patch('niu.http')
+    def test_menu_changed_vehicle_or_binding_no_send(self,http):
+        self.enable_menu(vehicle=niu.vehicle_digest('other'))
+        http.return_value=self.owner
+        with patch.object(self.bot,'api'):self.bot.handle(self.cb('begin','acc-on'))
+        self.assertEqual(http.call_count,1);self.assertIsNone(self.store.get('last_trial'))
+        http.reset_mock();self.enable_menu(binding='other')
+        with patch.object(self.bot,'api'):self.bot.handle(self.cb('begin','acc-on'))
+        http.assert_not_called()
+    @patch('niu.http')
+    def test_menu_shutdown_stale_at_final_stops(self,http):
+        self.enable_menu()
+        http.side_effect=[self.owner,{'status':0,'data':self.snap(5,1)['data']},self.owner,{'status':0,'data':self.snap(80,1)['data']}]
+        with patch.object(self.bot,'api'):
+            self.bot.handle(self.cb('begin','acc-off'));a=self.store.get('telegram_arm')
+            self.bot.handle(self.cb('confirm',a['nonce']))
+        self.assertEqual(http.call_count,4);self.assertIsNone(self.store.get('last_trial'))
+    @patch('niu.http')
+    def test_menu_disabled_between_selection_and_confirmation(self,http):
+        self.enable_menu()
+        http.side_effect=[self.owner,{'status':0,'data':self.snap(140)['data']}]
+        with patch.object(self.bot,'api'):
+            self.bot.handle(self.cb('begin','seat'));a=self.store.get('telegram_arm')
+            self.store.set('telegram_control_policy',None)
+            self.bot.handle(self.cb('confirm',a['nonce']))
+        self.assertEqual(http.call_count,2);self.assertIsNone(self.store.get('last_trial'))
+    @patch('niu.http')
+    def test_menu_resolution_bound_to_specific_record(self,http):
+        p=self.enable_menu()
+        record={'action':'seat','result':'ack_unverified','control_source':'menu','control_owner':42,'vehicle_binding':p['vehicle'],'config_binding':p['binding'],'time':'old'}
+        self.store.set('last_trial',record)
+        with patch.object(self.bot,'api'):
+            self.bot.control_panel(42);nonce=self.bot.resolve_prompt[1]
+            self.store.set('last_trial',dict(record,time='new'))
+            self.bot.handle(self.cb('resolve',nonce))
+        self.assertEqual(self.store.get('last_trial')['result'],'ack_unverified');http.assert_not_called()
+    @patch('niu.http')
+    def test_control_enable_and_disable_no_command(self,http):
+        import io,contextlib
+        http.return_value=self.owner
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d);data=root/'data';niu.secure_dir(data)
+            with patch.multiple(niu,DATA=data,DB=data/'niu.db'),patch.object(niu,'read_config',return_value=C),patch.object(niu,'local_auth_cache',return_value=self.auth),patch('sys.stdin.isatty',return_value=True),patch('builtins.input',return_value='ENABLE'):
+                with contextlib.redirect_stdout(io.StringIO()) as out,patch.object(out,'isatty',return_value=True):
+                    niu.control_enable_cli();store=niu.Store();p=store.get('telegram_control_policy');store.close()
+                    self.assertEqual(p['owner'],42);self.assertEqual(p['vehicle'],niu.vehicle_digest('vehicle0'))
+                    niu.control_disable_cli();store=niu.Store();self.assertIsNone(store.get('telegram_control_policy'));store.close()
+        self.assertEqual(http.call_count,1)
     @patch('niu.http')
     def test_local_arm_creates_only_selected_action_no_write(self,http):
         import io,contextlib

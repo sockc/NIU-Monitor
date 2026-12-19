@@ -27,7 +27,7 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-VERSION = '0.3.0-rc11g'
+VERSION = '0.3.0-rc12'
 ROOT = Path(os.environ.get('NIU_ROOT', Path(__file__).resolve().parent))
 CFG = ROOT / 'config' / 'config.json'
 DATA = ROOT / 'data'
@@ -476,6 +476,7 @@ class Bot:
     def __init__(self,c,store,auth_cache=None,auto_refresh=False):
         self.auto_refresh=auto_refresh;self.c=c; self.store=store; self.niu=Niu(c,auth_cache); self.url='https://api.telegram.org/bot'+c['telegram_token']+'/'
         self.offset=store.get('offset'); self.last_query=0; self.cache=None
+        self.control_session=secrets.token_hex(12);self.resolve_prompt=None
         self.next_probe=0;self.retry_after=0;self.started=utc_now();self.alert_retry={};self.verified=False;self.read_failure_streak=0
         previous=store.get('cloud_health')
         if isinstance(previous,dict) and isinstance(previous.get('state'),str) and transient_read_error(previous['state'],previous.get('status')):
@@ -616,12 +617,15 @@ class Bot:
             '最近云端成功：'+local_time(self.store.get('cloud_last_success'))+'（北京时间）',
             '最近失败：'+last_failure,
             '云端检查：低频只读；自动密码登录关闭',
-            '车辆控制：现场单次授权试验','本次启动：'+local_time(self.started)+'（北京时间）',
+            '车辆控制：'+('现场菜单已启用（关机试验）' if any(menu_control_policy(self.store,self.niu,o) for o in self.c['owner_ids']) else '现场单次授权试验'),'本次启动：'+local_time(self.started)+'（北京时间）',
             '本页不主动请求小牛云端。'])
+    def menu_for(self,owner):
+        if not menu_control_policy(self.store,self.niu,owner):return MENU
+        return {'inline_keyboard':MENU['inline_keyboard'][:-1]+[[{'text':'⚙️ 服务状态','callback_data':'health'},{'text':'🔑 控车','callback_data':'control'}],[{'text':'开机','callback_data':'ctl:begin:acc-on'},{'text':'打开座桶','callback_data':'ctl:begin:seat'}],[{'text':'关机试验','callback_data':'ctl:begin:acc-off'}]]}
     def reply_panel(self,chat_id,out,msg=None):
-        params={'chat_id':chat_id,'text':out,'reply_markup':MENU}
+        params={'chat_id':chat_id,'text':out,'reply_markup':self.menu_for(chat_id)}
         if msg is not None and type(msg.get('message_id')) is int:
-            if msg.get('text')==out and msg.get('reply_markup')==MENU:return
+            if msg.get('text')==out and msg.get('reply_markup')==params['reply_markup']:return
             self.api('editMessageText',dict(params,message_id=msg['message_id']))
         else:self.api('sendMessage',params)
     def action(self,action,chat_id,msg=None):
@@ -644,14 +648,24 @@ class Bot:
         self.reply_panel(chat_id,out,None if loc else msg)
         if loc:self.api('sendLocation',{'chat_id':chat_id,'latitude':loc[1],'longitude':loc[2]})
     def control_reply(self,owner,text,buttons=None):
-        try:self.api('sendMessage',{'chat_id':owner,'text':text,'reply_markup':{'inline_keyboard':buttons} if buttons else MENU})
+        try:self.api('sendMessage',{'chat_id':owner,'text':text,'reply_markup':{'inline_keyboard':buttons} if buttons else self.menu_for(owner)})
         except APIError as ex:
             LOG.warning('控车消息发送失败：%s (%s)',ex.kind,ex.status or '-')
             raise APIError('control_telegram_delivery_failed',ex.status) from None
     def control_panel(self,owner):
         previous=self.store.get('last_trial')
+        policy=menu_control_policy(self.store,self.niu,owner)
         if unresolved_trial(self.store):
-            self.control_reply(owner,'上次'+CONTROL_LABELS.get(previous.get('action'),'控车')+'结果待现场核对；不能重复发送。请恢复安全状态后处理未决记录。')
+            text='上次'+CONTROL_LABELS.get(previous.get('action'),'控车')+'结果待现场核对；不能重复发送。请恢复安全状态后处理未决记录。'
+            if policy and self.can_resolve_menu(previous,owner,policy):
+                nonce=secrets.token_hex(12)
+                self.resolve_prompt=(owner,nonce,record_digest(previous),time.monotonic()+60)
+                self.control_reply(owner,text+'\n仅在现场确认实际动作、车辆已恢复安全状态且没有待执行动作时解除记录。解除不是重新发送。',[[{'text':'现场已核对并恢复安全状态','callback_data':'ctl:resolve:'+nonce}]])
+            else:self.control_reply(owner,text)
+            return
+        if policy:
+            self.store.set('telegram_arm',None)
+            self.control_reply(owner,'现场控车：请选择动作。关机仍为试验功能。',self.menu_for(owner)['inline_keyboard'][-2:])
             return
         arm=active_arm(self.store,self.niu,owner,allow_expired_confirmation=True)
         if arm and arm['phase']=='confirm':
@@ -662,13 +676,33 @@ class Bot:
             return
         label=CONTROL_LABELS[arm['action']]
         self.control_reply(owner,'现场控车试验：'+label+'\n授权到期：'+local_time(arm['expires_at'])+'（北京时间）\n仅限本人在车辆旁，停车稳固、无人骑乘、未充电。',[[{'text':label,'callback_data':'ctl:select:'+arm['nonce']}],[{'text':'取消授权','callback_data':'ctl:cancel:'+arm['nonce']}]])
+    def can_resolve_menu(self,record,owner,policy):
+        return isinstance(record,dict) and record.get('control_source')=='menu' and record.get('control_owner')==owner and record.get('vehicle_binding')==policy['vehicle'] and record.get('config_binding')==policy['binding']
     def control_callback(self,data,owner):
         if owner not in self.c['owner_ids']:return
+        policy=menu_control_policy(self.store,self.niu,owner)
+        if data.startswith('ctl:begin:'):
+            action=data.split(':')[-1]
+            if not policy or action not in CONTROL_LABELS:return
+            if unresolved_trial(self.store):self.control_panel(owner);return
+            now=time.time();nonce=secrets.token_hex(12)
+            self.resolve_prompt=None
+            self.store.set('telegram_arm',{'owner':owner,'action':action,'vehicle':policy['vehicle'],'binding':policy['binding'],'source':'menu','session':self.control_session,'created_at':now,'expires_at':now+TELEGRAM_ARM_SECONDS,'phase':'armed','nonce':nonce})
+            self.control_callback('ctl:select:'+nonce,owner)
+            return
+        if data.startswith('ctl:resolve:'):
+            prompt=self.resolve_prompt;self.resolve_prompt=None
+            record=self.store.get('last_trial')
+            if not policy or not prompt or prompt[0]!=owner or not secrets.compare_digest(prompt[1],data.split(':')[-1]) or time.monotonic()>=prompt[3] or not unresolved_trial(self.store) or not self.can_resolve_menu(record,owner,policy) or prompt[2]!=record_digest(record):
+                self.control_reply(owner,'核对按钮失效；请重新打开控车菜单。');return
+            record['result']='manually_resolved';self.store.set('last_trial',record)
+            self.control_reply(owner,'已记录本人现场核对并恢复安全状态；未发送控制指令。')
+            return
         match=re.fullmatch(r'ctl:(select|confirm|cancel):([0-9a-f]{24})',data)
         if not match:return
         phase,nonce=match.groups()
         arm=active_arm(self.store,self.niu,owner,'confirm' if phase=='confirm' else 'armed' if phase=='select' else None)
-        if not arm or not secrets.compare_digest(arm['nonce'],nonce):
+        if not arm or not secrets.compare_digest(arm['nonce'],nonce) or arm.get('source')=='menu' and (not policy or arm.get('session')!=self.control_session or arm['vehicle']!=policy['vehicle']):
             self.control_reply(owner,'本次按钮已过期、已使用或无效；本次点击未发送控制指令。请重新发送 /control 查看当前状态。');return
         if phase=='cancel':
             self.store.set('telegram_arm',None)
@@ -692,7 +726,8 @@ class Bot:
                 safety={'seat':'确认车锁已锁定、未通电、座桶已关闭且活动范围安全。','acc-on':'确认车锁已锁定、未通电、座桶已关闭，不触碰油门。','acc-off':'确认已通电且静止。'}[arm['action']]
                 freshness='（旧上报不代表现场现状）' if data_age>TRIAL_MAX_AGE else ''
                 delivery_start=time.monotonic()
-                self.control_reply(owner,f'确认{label}？\n车辆上报：{data_age:.1f} 秒前{freshness}。\n本人必须仍在车旁，亲眼确认停车稳固、无人骑乘、未充电、周围安全。{safety}\n消息送达后最多60秒内确认（不超过授权到期 {local_time(arm["expires_at"])}），执行前再次复核。',[[{'text':'本人在车旁，确认'+label,'callback_data':'ctl:confirm:'+arm['nonce']}],[{'text':'取消','callback_data':'ctl:cancel:'+arm['nonce']}]])
+                expiry_hint='60秒内确认，执行前再次复核。' if arm.get('source')=='menu' else f'消息送达后最多60秒内确认（不超过授权到期 {local_time(arm["expires_at"])}），执行前再次复核。'
+                self.control_reply(owner,f'确认{label}？\n车辆上报：{data_age:.1f} 秒前{freshness}。\n本人必须仍在车旁，亲眼确认停车稳固、无人骑乘、未充电、周围安全。{safety}\n{expiry_hint}',[[{'text':'本人在车旁，确认'+label,'callback_data':'ctl:confirm:'+arm['nonce']}],[{'text':'取消','callback_data':'ctl:cancel:'+arm['nonce']}]])
                 now=time.time();expires=min(arm['expires_at'],now+TELEGRAM_CONFIRM_SECONDS)
                 LOG.info('控车 %s 确认消息发送 %.2f 秒；可用确认窗口 %.1f 秒',arm['action'],time.monotonic()-delivery_start,max(0,expires-now))
                 if expires<=now:raise APIError('trial_confirmation_expired')
@@ -702,7 +737,7 @@ class Bot:
             record=telegram_control_once(self.niu,arm,self.store)
             self.cache=None;self.last_query=0
             desc={'cloud_observed':'云端已观测到目标 ACC 状态，仍需现场核对。','ack_unverified':'云端已应答，实际动作仍需现场确认。','uncertain':'结果不明确，不得重发。'}[record['result']]
-            self.control_reply(owner,CONTROL_LABELS[arm['action']]+'：'+desc+'\n请求耗时 '+str(record['http_elapsed_seconds'])+' 秒。'+trial_command_report(record)+trial_readback_report(record)+('\n请恢复安全状态后，在 VPS 使用 trial-resolve 清除未决记录。' if record['result']!='cloud_observed' else ''))
+            self.control_reply(owner,CONTROL_LABELS[arm['action']]+'：'+desc+'\n请求耗时 '+str(record['http_elapsed_seconds'])+' 秒。'+trial_command_report(record)+trial_readback_report(record)+(('\n现场核对并恢复安全状态后，打开控车菜单解除未决记录。' if arm.get('source')=='menu' else '\n请恢复安全状态后，在 VPS 使用 trial-resolve 清除未决记录。') if record['result']!='cloud_observed' else ''))
         except APIError as ex:
             if ex.kind=='control_telegram_delivery_failed':
                 if phase=='select':rearm_control(self.store,arm)
@@ -716,7 +751,7 @@ class Bot:
         if isinstance(callback,dict):
             msg=callback.get('message');data=callback.get('data');qid=callback.get('id')
             if not isinstance(msg,dict) or not allowed({'from':callback.get('from'),'chat':msg.get('chat')},self.c['owner_ids']):return
-            if not isinstance(qid,str) or not isinstance(data,str) or (data not in ACTIONS and not re.fullmatch(r'ctl:(select|confirm|cancel):[0-9a-f]{24}',data)) or type(msg.get('message_id')) is not int:return
+            if not isinstance(qid,str) or not isinstance(data,str) or (data not in ACTIONS and not re.fullmatch(r'ctl:(select|confirm|cancel|resolve):[0-9a-f]{24}|ctl:begin:(seat|acc-on|acc-off)',data)) or type(msg.get('message_id')) is not int:return
             try:self.api('answerCallbackQuery',{'callback_query_id':qid})
             except APIError as ex:
                 # Expired callback IDs must not cause endless replay after restart.
@@ -734,7 +769,7 @@ class Bot:
         if cmd in COMMANDS:self.action(COMMANDS[cmd],msg['chat']['id'])
     def run(self):
         self.api('getMe',{})
-        LOG.info('Bot 验证成功，服务已启动；控制默认关闭，仅本地单次授权')
+        LOG.info('Bot 验证成功，服务已启动；%s','现场控车菜单已启用' if any(menu_control_policy(self.store,self.niu,o) for o in self.c['owner_ids']) else '控制默认关闭，仅本地单次授权')
         delay=2
         while True:
             try:
@@ -1027,6 +1062,15 @@ def unresolved_trial(store):
 def vehicle_digest(sn):
     return hashlib.sha256(sn.encode()).hexdigest()
 
+def menu_control_policy(store,api,owner):
+    p=store.get('telegram_control_policy')
+    if not isinstance(p,dict) or not api.auth_cache or type(owner) is not int or p.get('owner')!=owner or p.get('binding')!=api.auth_cache.binding:return None
+    if not isinstance(p.get('vehicle'),str) or not re.fullmatch(r'[0-9a-f]{64}',p['vehicle']):return None
+    return p
+
+def record_digest(record):
+    return hashlib.sha256(json.dumps(record,sort_keys=True,ensure_ascii=False).encode()).hexdigest()
+
 def active_arm(store,api,owner,phase=None,allow_expired_confirmation=False):
     arm=store.get('telegram_arm');now=time.time()
     if not isinstance(arm,dict) or not api.auth_cache or arm.get('binding')!=api.auth_cache.binding or arm.get('owner')!=owner or arm.get('action') not in CONTROL_LABELS:return None
@@ -1047,6 +1091,31 @@ def rearm_control(store,arm):
     arm.pop('confirmed_until',None)
     store.set('telegram_arm',arm)
     return arm
+
+def control_enable_cli(owner=None):
+    if not sys.stdin.isatty() or not sys.stdout.isatty():raise APIError('interactive_required')
+    with exclusive():
+        c=read_config();owner=owner if owner is not None else c['owner_ids'][0] if len(set(c['owner_ids']))==1 else None
+        if type(owner) is not int or owner not in c['owner_ids']:raise ValueError('多个授权用户时必须指定 --owner')
+        store=Store()
+        try:
+            if unresolved_trial(store):raise APIError('previous_trial_unresolved')
+            api=Niu(c,local_auth_cache());sn,v=api.owner_vehicle()
+            if not isinstance(v.get('sku_name'),str) or not v['sku_name'].startswith('FX 风速'):raise APIError('control_not_allowed')
+            print('启用本人私聊现场控车菜单：开机、打开座桶、关机试验。长期启用仅绑定指定车主和车辆；仅限本人在车旁操作，每次仍需现场确认。保护 Telegram 账号和 Bot Token。')
+            confirm_keyword('ENABLE')
+            store.set('telegram_arm',None)
+            store.set('telegram_control_policy',{'owner':owner,'binding':api.auth_cache.binding,'vehicle':vehicle_digest(sn)})
+            print('已启用。启动 Bot 后无需再次执行 VPS 授权。')
+        finally:store.close()
+
+def control_disable_cli():
+    with exclusive():
+        store=Store()
+        try:
+            store.set('telegram_control_policy',None);store.set('telegram_arm',None)
+        finally:store.close()
+    print('已关闭现场控车菜单及旧授权。未决记录保留。')
 
 def telegram_arm_cli(action,owner=None):
     if not sys.stdin.isatty() or not sys.stdout.isatty():raise APIError('interactive_required')
@@ -1120,6 +1189,7 @@ def telegram_control_once(api,arm,store):
     if not api.token or now>=api.expires or now<api.read_after:raise APIError('control_auth_not_ready')
     before=parse_time(snap['data'].get('infoTimestamp'))
     record={'action':action,'mode':'telegram_onsite','time':utc_now(),'result':'pending','data_age_seconds':round(telemetry_age(snap),1)}
+    if arm.get('source')=='menu':record.update(control_source='menu',control_owner=arm['owner'],vehicle_binding=arm['vehicle'],config_binding=arm['binding'])
     store.set('last_trial',record)
     start=time.monotonic()
     if start>=deadline or telegram_control_reasons(snap,action):
@@ -1261,7 +1331,7 @@ def backup(path):
             store=Store(); copy=sqlite3.connect(src)
             try:
                 store.conn.backup(copy)
-                with copy:copy.execute("DELETE FROM meta WHERE key='telegram_arm'")
+                with copy:copy.execute("DELETE FROM meta WHERE key IN ('telegram_arm','telegram_control_policy')")
             finally: copy.close();store.close()
             zpath=Path(tmp)/'backup.zip'
             with zipfile.ZipFile(zpath,'w',zipfile.ZIP_DEFLATED) as z:
@@ -1292,7 +1362,7 @@ def restore(path):
             # Host-specific status/notification deduplication must not follow migration.
             conn=sqlite3.connect(stage)
             try:
-                with conn:conn.execute("DELETE FROM meta WHERE key IN ('cloud_health','cloud_last_success','cloud_last_failure','auth_incident','refresh_notice','telegram_arm')")
+                with conn:conn.execute("DELETE FROM meta WHERE key IN ('cloud_health','cloud_last_success','cloud_last_failure','auth_incident','refresh_notice','telegram_arm','telegram_control_policy')")
             finally:conn.close()
             atomic_write(DB,stage.read_bytes())
             try:atomic_write(CFG,config)
@@ -1305,6 +1375,8 @@ def main():
     p=argparse.ArgumentParser();sub=p.add_subparsers(dest='command',required=True)
     for name in ('configure','check','run','control-check','trial-resolve','auth-status','authorize','refresh-trial','prepare-compose','telemetry-watch','stale-seat-trial'):sub.add_parser(name)
     sub.add_parser('control-trial').add_argument('action',choices=tuple(TRIAL_COMMANDS))
+    sub.add_parser('control-enable').add_argument('--owner',type=int)
+    sub.add_parser('control-disable')
     arm=sub.add_parser('control-arm');arm.add_argument('action',choices=tuple(CONTROL_LABELS));arm.add_argument('--owner',type=int)
     for name in ('backup','restore'):sub.add_parser(name).add_argument('file')
     a=p.parse_args()
@@ -1326,6 +1398,8 @@ def main():
         elif a.command=='trial-resolve':trial_resolve()
         elif a.command=='stale-seat-trial':stale_seat_cli()
         elif a.command=='control-arm':telegram_arm_cli(a.action,a.owner)
+        elif a.command=='control-enable':control_enable_cli(a.owner)
+        elif a.command=='control-disable':control_disable_cli()
         else:
             with exclusive():
                 c=read_config();store=Store()
