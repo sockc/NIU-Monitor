@@ -1,4 +1,4 @@
-"""NIU Monitor 0.3.0-rc8: owner-only, read-only cloud client and Telegram bot."""
+"""NIU Monitor 0.3.0-rc11a: owner-only, read-only cloud client and Telegram bot."""
 import argparse
 import contextlib
 import datetime as dt
@@ -26,7 +26,7 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-VERSION = '0.3.0-rc8'
+VERSION = '0.3.0-rc11a'
 ROOT = Path(os.environ.get('NIU_ROOT', Path(__file__).resolve().parent))
 CFG = ROOT / 'config' / 'config.json'
 DATA = ROOT / 'data'
@@ -706,11 +706,36 @@ def control_reasons(s,action=None,now=None):
     return reasons
 
 def control_report(s):
-    m=s['data']; lines=['V0.3 RC1 控车前置检查（只读）','车辆：'+text_value(s.get('model')),'上报：'+local_time(m.get('infoTimestamp')),'数据年龄：'+age_text(s.get('queried_at'),m.get('infoTimestamp')),'速度：'+number(m.get('nowSpeed'))+' km/h','在线：'+boolean(m.get('isConnected'),'是','否'),'充电：'+boolean(m.get('isCharging'),'是','否'),'ACC：'+boolean(m.get('isAccOn'),'已通电','未通电'),'座桶锁原始状态：'+text_value(m.get('is_cushion_lock_on'))]
+    m=s['data']; lines=['NIU Monitor '+VERSION+' 控车前置检查（只读）','车辆：'+text_value(s.get('model')),'上报：'+local_time(m.get('infoTimestamp')),'数据年龄：'+age_text(s.get('queried_at'),m.get('infoTimestamp')),'速度：'+number(m.get('nowSpeed'))+' km/h','在线：'+boolean(m.get('isConnected'),'是','否'),'充电：'+boolean(m.get('isCharging'),'是','否'),'ACC：'+boolean(m.get('isAccOn'),'已通电','未通电'),'座桶锁原始状态：'+text_value(m.get('is_cushion_lock_on'))]
     for action in TRIAL_COMMANDS:
         reasons=control_reasons(s,action)
         lines.append(action+'：'+('；'.join(reasons) if reasons else '前置条件满足（仍需本人在车旁确认）'))
     return '\n'.join(lines)
+
+def watch_telemetry(api, samples=5):
+    """Bounded read-only observation; never wake the ECU, authenticate or control it."""
+    if type(samples) is not int or not 1<=samples<=5:raise ValueError('观察次数必须为1至5')
+    sn,v=api.owner_vehicle()
+    print('车辆上报观察（只读，最多5次车况查询，间隔15秒）',flush=True)
+    print('只使用现有 Token；遇到错误立即停止，不自动重试。',flush=True)
+    prev=None;valid_count=0;advance_count=0;fresh_count=0
+    for i in range(samples):
+        if i:time.sleep(15)
+        snap=api.snapshot_for(sn,v);m=snap['data']
+        queried=parse_time(snap.get('queried_at'));stamp=parse_time(m.get('infoTimestamp'))
+        age=(queried-stamp).total_seconds() if queried and stamp else None
+        if age is None or age<0:
+            timing='无有效上报时间';change='未知'
+        else:
+            valid_count+=1
+            timing=f'{age:.1f} 秒'+('（30秒内）' if age<=TRIAL_MAX_AGE else '（数据较旧）')
+            if age<=TRIAL_MAX_AGE:fresh_count+=1
+            change='初次样本' if prev is None else '已更新' if stamp>prev else '时间未变' if stamp==prev else '时间倒退'
+            if prev is not None and stamp>prev:advance_count+=1
+            prev=stamp
+        print(f'[{i+1}/{samples}] 查询 {local_time(snap.get("queried_at"))} | 上报 {local_time(m.get("infoTimestamp"))} | 年龄 {timing} | {change} | 在线 {boolean(m.get("isConnected"),"是","否")} | ACC {boolean(m.get("isAccOn"),"通电","未通电")}',flush=True)
+    print(f'观察结束：有效样本 {valid_count}/{samples}；上报时间推进 {advance_count} 次；30秒内样本 {fresh_count} 次。',flush=True)
+    print('时间推进仅表示云端收到较新的上报，不能证明查询本身触发了唤醒。未发送控制指令。',flush=True)
 
 def local_trial(api,action,confirmed_sn,store):
     # Fresh owner and telemetry recheck; identity must still match pre-confirmation.
@@ -923,7 +948,7 @@ def main():
     os.umask(0o077)
     logging.basicConfig(level=logging.INFO,format='%(asctime)s %(levelname)s %(message)s')
     p=argparse.ArgumentParser();sub=p.add_subparsers(dest='command',required=True)
-    for name in ('configure','check','run','control-check','trial-resolve','auth-status','authorize','refresh-trial','prepare-compose'):sub.add_parser(name)
+    for name in ('configure','check','run','control-check','trial-resolve','auth-status','authorize','refresh-trial','prepare-compose','telemetry-watch'):sub.add_parser(name)
     sub.add_parser('control-trial').add_argument('action',choices=tuple(TRIAL_COMMANDS))
     for name in ('backup','restore'):sub.add_parser(name).add_argument('file')
     a=p.parse_args()
@@ -934,6 +959,8 @@ def main():
         elif a.command=='restore':restore(a.file)
         elif a.command=='check':
             with exclusive():print(format_status(Niu(read_config(),local_auth_cache()).snapshot()))
+        elif a.command=='telemetry-watch':
+            with exclusive():watch_telemetry(Niu(read_config(),local_auth_cache()))
         elif a.command=='control-check':
             with exclusive():print(control_report(Niu(read_config(),local_auth_cache()).snapshot()))
         elif a.command=='auth-status':auth_status()

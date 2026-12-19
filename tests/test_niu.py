@@ -580,4 +580,42 @@ class ComposeIdentityTest(unittest.TestCase):
                 prior=(root/'.env').read_bytes();niu.prepare_compose();self.assertEqual(prior,(root/'.env').read_bytes())
             http.assert_not_called()
 
+
+
+class TelemetryWatchTest(unittest.TestCase):
+    @patch('niu.time.sleep')
+    @patch('niu.http')
+    def test_watch_read_only_bounded(self,http,sleep):
+        import io,contextlib
+        now=niu.time.time()
+        http.side_effect=[{'status':0,'data':{'items':[{'sn_id':'secret-sn','isMaster':True}]}}]+[{'status':0,'data':{'infoTimestamp':int((now-100 if i<2 else now-2)*1000),'isConnected':True,'isAccOn':False}} for i in range(5)]
+        a=niu.Niu(C);a.token='secret-token';a.expires=niu.time.monotonic()+300
+        output=io.StringIO()
+        with contextlib.redirect_stdout(output):niu.watch_telemetry(a)
+        self.assertEqual(http.call_count,6);self.assertEqual(sleep.call_count,4)
+        self.assertTrue(all('oauth2/token' not in call.args[0] and '/cmd/' not in call.args[0] for call in http.call_args_list))
+        self.assertIn('上报时间推进 1 次',output.getvalue());self.assertNotIn('secret',output.getvalue())
+    @patch('niu.time.sleep')
+    @patch('niu.http')
+    def test_stops_on_error_no_repeat(self,http,sleep):
+        import contextlib,io
+        http.side_effect=[{'status':0,'data':{'items':[{'sn_id':'x','isMaster':True}]}},niu.APIError('network_timeout')]
+        a=niu.Niu(C);a.token='test';a.expires=niu.time.monotonic()+300
+        with contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(niu.APIError,'network_timeout'):niu.watch_telemetry(a)
+        self.assertEqual(http.call_count,2);sleep.assert_not_called()
+    @patch('niu.http')
+    def test_expired_no_password_or_refresh(self,http):
+        with self.assertRaisesRegex(niu.APIError,'manual_authorization_required'):niu.watch_telemetry(niu.Niu(C))
+        http.assert_not_called()
+    def test_future_and_missing_timestamps_not_fresh(self):
+        import io,contextlib,datetime as dt
+        from unittest.mock import Mock
+        api=Mock();api.owner_vehicle.return_value=('x',{})
+        now=dt.datetime.now(dt.timezone.utc)
+        api.snapshot_for.return_value={'data':{'infoTimestamp':int((now.timestamp()+60)*1000)},'queried_at':now.isoformat()}
+        out=io.StringIO()
+        with contextlib.redirect_stdout(out):niu.watch_telemetry(api,1)
+        self.assertIn('有效样本 0/1',out.getvalue());self.assertIn('30秒内样本 0 次',out.getvalue())
+
 if __name__=="__main__":unittest.main()
