@@ -1,0 +1,7 @@
+/config/
+/data/
+/backups/
+*.gpg
+.env
+__pycache__/
+*.pyc

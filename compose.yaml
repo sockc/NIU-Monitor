@@ -1,0 +1,20 @@
+services:
+  niu:
+    build: .
+    user: "${NIU_UID:-1000}:${NIU_GID:-1000}"
+    restart: unless-stopped
+    init: true
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    volumes:
+      - ./config:/state/config:ro
+      - ./data:/state/data
+    tmpfs:
+      - /tmp
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "3"
