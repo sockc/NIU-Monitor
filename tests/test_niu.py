@@ -45,6 +45,35 @@ class Test(unittest.TestCase):
     def test_no_unauthorized_requests(self,http):
         b=niu.Bot(C,type('S',(),{'get':lambda *_:None})());b.handle({'message':{'chat':{'id':99,'type':'private'},'from':{'id':99},'text':'/status'}});http.assert_not_called()
 
+class AuthCacheTest(unittest.TestCase):
+    @patch('niu.http')
+    def test_reuse_across_process_objects(self,http):
+        with tempfile.TemporaryDirectory() as d:
+            path=Path(d)/'auth.json';cache=niu.AuthCache(path,'config1')
+            http.side_effect=[{'data':{'token':{'access_token':'test-token','expires_in':3600}}},{'status':0,'data':{'items':[]}}, {'status':0,'data':{'items':[]}}]
+            niu.Niu(C,cache).query('/v5/scooter/list');niu.Niu(C,niu.AuthCache(path,'config1')).query('/v5/scooter/list')
+            self.assertEqual(http.call_count,3);self.assertEqual(sum('oauth2/token' in call.args[0] for call in http.call_args_list),1)
+            self.assertEqual(path.stat().st_mode & 0o777,0o600);self.assertIsNone(niu.Niu(C,niu.AuthCache(path,'config2')).token)
+    @patch('niu.http')
+    def test_login_failure_cooldown_persists(self,http):
+        with tempfile.TemporaryDirectory() as d:
+            cache=niu.AuthCache(Path(d)/'auth.json','config1');http.return_value={'code':123,'message':'操作频繁，请稍后重试，sensitive-test'}
+            with self.assertRaisesRegex(niu.APIError,'login_rate_limited'):niu.Niu(C,cache).login()
+            with self.assertRaisesRegex(niu.APIError,'login_cooldown'):niu.Niu(C,cache).login()
+            self.assertEqual(http.call_count,1)
+    @patch('niu.http')
+    def test_expired_cached_token_invalidated(self,http):
+        with tempfile.TemporaryDirectory() as d:
+            cache=niu.AuthCache(Path(d)/'auth.json','cfg');cache.save('old',niu.time.time()+100,0)
+            http.side_effect=[niu.APIError('http_error',401),{'data':{'token':{'access_token':'new','expires_in':3600}}},{'status':0,'data':{}}]
+            niu.Niu(C,cache).query('/v5/scooter/list');self.assertEqual(cache.load()['token'],'new');self.assertEqual(http.call_count,3)
+    def test_cache_permission(self):
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d)/'auth.json';p.write_text('{}');p.chmod(0o644)
+            with self.assertRaisesRegex(niu.APIError,'unsafe_auth_cache_permissions'):niu.AuthCache(p,'cfg').load()
+    def test_login_error_redacted(self):
+        err=niu.login_error({'code':13,'message':'验证码 1234567 account hidden'});self.assertEqual(err.kind,'login_verification_required');self.assertEqual(err.status,13);self.assertNotIn('1234567',str(err))
+
 class TelegramMenuTest(unittest.TestCase):
     def setUp(self):
         self.bot=niu.Bot(C,type('S',(),{'get':lambda *_:None})())

@@ -1,4 +1,4 @@
-"""NIU Monitor 0.3.0-rc1: owner-only, read-only cloud client and Telegram bot."""
+"""NIU Monitor 0.3.0-rc2: owner-only, read-only cloud client and Telegram bot."""
 import argparse
 import contextlib
 import datetime as dt
@@ -22,7 +22,7 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-VERSION = '0.3.0-rc1'
+VERSION = '0.3.0-rc2'
 ROOT = Path(os.environ.get('NIU_ROOT', Path(__file__).resolve().parent))
 CFG = ROOT / 'config' / 'config.json'
 DATA = ROOT / 'data'
@@ -117,22 +117,66 @@ class Store:
             self.conn.execute('INSERT INTO meta VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',(key,json.dumps(value,ensure_ascii=False)))
     def close(self): self.conn.close()
 
+class AuthCache:
+    """Private same-server token cache. Deliberately excluded from migration backup."""
+    def __init__(self,path,binding):self.path=Path(path);self.binding=binding
+    def load(self):
+        if not self.path.exists():return {}
+        if self.path.is_symlink() or self.path.stat().st_mode & 0o077:raise APIError('unsafe_auth_cache_permissions')
+        try:
+            r=json.loads(self.path.read_text())
+            return r if isinstance(r,dict) and r.get('binding')==self.binding else {}
+        except (ValueError,OSError):return {}
+    def save(self,token,expires_at,not_before):
+        atomic_write(self.path,json.dumps({'binding':self.binding,'token':token,'expires_at':expires_at,'not_before':not_before}).encode())
+
+def local_auth_cache():
+    # Bind token to the exact configuration revision; host and container see the same mounted file.
+    st=CFG.stat()
+    return AuthCache(DATA/'auth-cache.json',f'{st.st_mtime_ns}:{st.st_size}')
+
+def login_error(r):
+    msg=' '.join(str(r.get(k,'')) for k in ('message','desc','error','error_description')).lower()
+    if any(x in msg for x in ('频繁','稍后','次数','限流','too many','rate limit','frequent','try later')): kind='login_rate_limited'
+    elif any(x in msg for x in ('验证码','captcha','verification code','图形验证','短信验证')):kind='login_verification_required'
+    elif any(x in msg for x in ('密码错误','账号错误','账号不存在','incorrect password','invalid credentials','invalid_grant')):kind='login_credentials_rejected'
+    elif any(x in msg for x in ('风险','风控','risk','blocked','forbidden')):kind='login_risk_restricted'
+    else:kind='login_response_unrecognized'
+    codes=[r.get(k) for k in ('status','code','errorCode')]
+    return APIError(kind,next((x for x in codes if type(x) is int),None))
+
 class Niu:
-    def __init__(self,c):
-        self.c=c; self.token=None; self.expires=0; self.next_login=0
+    def __init__(self,c,auth_cache=None):
+        self.c=c; self.token=None; self.expires=0; self.next_login=0; self.auth_cache=auth_cache
+        if auth_cache:
+            saved=auth_cache.load(); wall=time.time(); now=time.monotonic()
+            t=saved.get('token'); end=saved.get('expires_at'); cooldown=saved.get('not_before')
+            if isinstance(t,str) and t and type(end) in (int,float) and 0<end-wall<=43201:
+                self.token=t;self.expires=now+end-wall
+            if type(cooldown) in (int,float) and 0<cooldown-wall<=301:self.next_login=now+cooldown-wall
+    def persist_auth(self):
+        if self.auth_cache:
+            now=time.monotonic();wall=time.time()
+            self.auth_cache.save(self.token,wall+max(0,self.expires-now),wall+max(0,self.next_login-now))
+    def invalidate(self):
+        self.token=None;self.expires=0;self.persist_auth()
     def login(self):
         now=time.monotonic()
         if now < self.next_login: raise APIError('login_cooldown')
-        self.next_login=now+60
-        r=http('https://account.niu.com/v3/api/oauth2/token','POST',{'account':self.c['account'],'password':hashlib.md5(self.c['password'].encode()).hexdigest(),'grant_type':'password','scope':'base','app_id':'niu_ktdrr960'},form=True)
+        self.token=None;self.expires=0;self.next_login=now+60;self.persist_auth()
+        try:
+            r=http('https://account.niu.com/v3/api/oauth2/token','POST',{'account':self.c['account'],'password':hashlib.md5(self.c['password'].encode()).hexdigest(),'grant_type':'password','scope':'base','app_id':'niu_ktdrr960'},form=True)
+        except APIError as ex:
+            self.next_login=time.monotonic()+(300 if ex.status in (403,429) else 60);self.persist_auth();raise
         try:
             t=r['data']['token']; token=t['access_token']
             if not isinstance(token,str) or not token: raise ValueError()
-        except (KeyError,TypeError,ValueError): raise APIError('login_failed') from None
+        except (KeyError,TypeError,ValueError):
+            self.next_login=time.monotonic()+300;self.persist_auth();raise login_error(r) from None
         self.token=token
-        try: ttl=max(60,min(int(t.get('expires_in',43200))-60,43200))
-        except (ValueError,TypeError): ttl=43200
-        self.expires=now+ttl
+        try: ttl=max(1,min(int(t.get('expires_in',3600))-60,43200))
+        except (ValueError,TypeError): ttl=3540
+        self.expires=time.monotonic()+ttl;self.persist_auth()
     def query(self,path,params=None):
         if path not in ('/v5/scooter/list','/v5/scooter/motor_data/index_info'):
             raise APIError('endpoint_not_allowed')
@@ -150,8 +194,9 @@ class Niu:
                 if not isinstance(r.get('data'),dict): raise APIError('invalid_data')
                 return r['data']
             except APIError as ex:
-                if not attempt and (ex.status==401 or ex.kind=='auth_expired'):
-                    self.token=None; self.login(); continue
+                if ex.status==401 or ex.kind=='auth_expired':
+                    self.invalidate()
+                    if not attempt:self.login();continue
                 raise
     def owner_vehicle(self):
         items=self.query('/v5/scooter/list').get('items')
@@ -291,8 +336,8 @@ def allowed(msg, owners):
     return isinstance(sender,dict) and isinstance(chat,dict) and chat.get('type')=='private' and type(sender.get('id')) is int and sender['id'] in owners and sender['id']==chat.get('id') and sender.get('is_bot') is not True
 
 class Bot:
-    def __init__(self,c,store):
-        self.c=c; self.store=store; self.niu=Niu(c); self.url='https://api.telegram.org/bot'+c['telegram_token']+'/'
+    def __init__(self,c,store,auth_cache=None):
+        self.c=c; self.store=store; self.niu=Niu(c,auth_cache); self.url='https://api.telegram.org/bot'+c['telegram_token']+'/'
         self.offset=store.get('offset'); self.last_query=0; self.cache=None
     def api(self,method,params):
         if method not in ('getUpdates','sendMessage','getMe','answerCallbackQuery','editMessageText','sendLocation'):raise APIError('telegram_method_not_allowed')
@@ -432,11 +477,11 @@ def local_trial(api,action,confirmed_sn,store):
 def trial_cli(action):
     if os.environ.get('NIU_ENABLE_LOCAL_TRIAL')!='1' or not sys.stdin.isatty() or not sys.stdout.isatty():raise APIError('local_interactive_trial_disabled')
     with exclusive():
-        api=Niu(read_config());sn,v=api.owner_vehicle();snap=api.snapshot_for(sn,v);print(control_report(snap))
+        api=Niu(read_config(),local_auth_cache());sn,v=api.owner_vehicle();snap=api.snapshot_for(sn,v);print(control_report(snap))
         if control_reasons(snap,action):raise APIError('control_precondition_failed')
         print('仅限本人在车辆旁、停车稳固、无人骑乘、未充电、周围安全时执行。请准备官方 App/钥匙或物理关机。')
         print('动作：',action,'；仅发送一次，不重试。座桶动作的实际含义尚未确认。')
-        if input('请输入完整确认语句 '+TRIAL_PHRASE+'：').strip()!=TRIAL_PHRASE:raise APIError('trial_cancelled')
+        if input('请输入完整确认语句（不含提示符号）\n'+TRIAL_PHRASE+'\n> ').strip().rstrip('：:')!=TRIAL_PHRASE:raise APIError('trial_cancelled')
         store=Store()
         try:result=local_trial(api,action,sn,store)
         finally:store.close()
@@ -519,20 +564,20 @@ def main():
         elif a.command=='backup':backup(a.file)
         elif a.command=='restore':restore(a.file)
         elif a.command=='check':
-            with exclusive():print(format_status(Niu(read_config()).snapshot()))
+            with exclusive():print(format_status(Niu(read_config(),local_auth_cache()).snapshot()))
         elif a.command=='control-check':
-            with exclusive():print(control_report(Niu(read_config()).snapshot()))
+            with exclusive():print(control_report(Niu(read_config(),local_auth_cache()).snapshot()))
         elif a.command=='control-trial':trial_cli(a.action)
         elif a.command=='trial-resolve':trial_resolve()
         else:
             with exclusive():
                 c=read_config();store=Store()
-                try: Bot(c,store).run()
+                try: Bot(c,store,local_auth_cache()).run()
                 finally:store.close()
     except KeyboardInterrupt:return 0
     except (APIError,ValueError,FileNotFoundError,PermissionError,subprocess.CalledProcessError) as ex:
         # Never print arbitrary exception strings: URL, credentials or response may be embedded.
-        LOG.error('操作失败：%s', ex.kind if isinstance(ex,APIError) else str(ex) if type(ex) is ValueError and not isinstance(ex,json.JSONDecodeError) else type(ex).__name__)
+        LOG.error('操作失败：%s', (ex.kind + (f' (code={ex.status})' if type(ex.status) is int else '')) if isinstance(ex,APIError) else str(ex) if type(ex) is ValueError and not isinstance(ex,json.JSONDecodeError) else type(ex).__name__)
         return 1
     return 0
 
