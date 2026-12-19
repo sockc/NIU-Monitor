@@ -824,6 +824,99 @@ class TelegramControlTest(unittest.TestCase):
 
 
     @patch('niu.http')
+    def test_confirmation_window_starts_after_delivery(self,http):
+        arm=self.arm('acc-on')
+        http.side_effect=[self.owner,{'status':0,'data':self.snap(140)['data']}]
+        wall=[niu.time.time()]
+        def send(method,params):
+            if method=='sendMessage' and params['text'].startswith('确认开机'):
+                self.assertIsNone(self.store.get('telegram_arm'))
+                wall[0]+=35
+        with patch('niu.time.time',side_effect=lambda:wall[0]),patch.object(self.bot,'api',side_effect=send):
+            self.bot.handle(self.cb('select',arm['nonce']))
+            a=self.store.get('telegram_arm')
+            self.assertEqual(a['confirmed_until'],wall[0]+60)
+            self.assertEqual(a['expires_at'],arm['expires_at'])
+        self.assertEqual(http.call_count,2)
+    @patch('niu.http')
+    def test_confirmation_near_expiry_separate_execution_budget(self,http):
+        arm=self.arm('seat',phase='confirm',confirmed_until=niu.time.time()+1)
+        wall=[niu.time.time()];mono=[niu.time.monotonic()];snap=self.snap(140)
+        def request(url,*args,**kwargs):
+            if '/scooter/list' in url:return self.owner
+            if '/index_info' in url:
+                wall[0]+=5;mono[0]+=5
+                return {'status':0,'data':snap['data']}
+            self.assertIn('/cmd/creat',url)
+            return {'status':0}
+        http.side_effect=request
+        with patch('niu.time.time',side_effect=lambda:wall[0]),patch('niu.time.monotonic',side_effect=lambda:mono[0]),patch.object(self.bot,'api'):
+            self.bot.handle(self.cb('confirm',arm['nonce']))
+        self.assertEqual(http.call_count,3)
+        self.assertEqual(self.store.get('last_trial')['result'],'ack_unverified')
+    @patch('niu.http')
+    def test_final_execution_timeout_reopens_selection_without_send(self,http):
+        arm=self.arm('acc-off',phase='confirm',confirmed_until=niu.time.time()+50)
+        mono=[niu.time.monotonic()];snap=self.snap(5,1)
+        def request(url,*args,**kwargs):
+            if '/scooter/list' in url:return self.owner
+            self.assertIn('/index_info',url);mono[0]+=31
+            return {'status':0,'data':snap['data']}
+        http.side_effect=request
+        with patch('niu.time.monotonic',side_effect=lambda:mono[0]),patch.object(self.bot,'api') as api:
+            self.bot.handle(self.cb('confirm',arm['nonce']))
+            self.assertIn('最终车况核验超时',api.call_args.args[1]['text'])
+            self.assertIn('未发送车辆指令',api.call_args.args[1]['text'])
+            self.bot.handle(self.cb('confirm',arm['nonce']))
+        a=self.store.get('telegram_arm')
+        self.assertEqual(a['phase'],'armed');self.assertNotEqual(a['nonce'],arm['nonce'])
+        self.assertEqual(a['expires_at'],arm['expires_at'])
+        self.assertEqual(http.call_count,2);self.assertIsNone(self.store.get('last_trial'))
+    @patch('niu.http')
+    def test_confirmation_delivery_failure_no_send_reopen_selection(self,http):
+        self.arm('acc-on')
+        http.side_effect=[self.owner,{'status':0,'data':self.snap(140)['data']}]
+        delivered=[]
+        def send(method,params):
+            if method=='sendMessage' and params['text'].startswith('确认开机'):
+                delivered.append(params['reply_markup']['inline_keyboard'][0][0]['callback_data'].split(':')[-1])
+                raise niu.APIError('network_timeout')
+        with patch.object(self.bot,'api',side_effect=send):
+            with self.assertRaises(niu.APIError) as err:self.bot.handle(self.cb('select','a'*24))
+            self.assertEqual(err.exception.kind,'control_telegram_delivery_failed')
+            self.bot.handle(self.cb('confirm',delivered[0]))
+        self.assertEqual(http.call_count,2);self.assertEqual(self.store.get('telegram_arm')['phase'],'armed')
+        self.assertIsNone(self.store.get('last_trial'))
+    @patch('niu.http')
+    def test_result_delivery_failure_never_rearms(self,http):
+        arm=self.arm('seat',phase='confirm',confirmed_until=niu.time.time()+50)
+        http.side_effect=[self.owner,{'status':0,'data':self.snap(140)['data']},{'status':0}]
+        def send(method,params):
+            if method=='sendMessage':raise niu.APIError('network_timeout')
+        with patch.object(self.bot,'api',side_effect=send):
+            with self.assertRaises(niu.APIError):self.bot.handle(self.cb('confirm',arm['nonce']))
+        with patch.object(self.bot,'api') as api:
+            self.bot.control_panel(42);self.assertIn('结果待现场核对',api.call_args.args[1]['text'])
+            self.bot.handle(self.cb('confirm',arm['nonce']))
+        self.assertEqual(http.call_count,3);self.assertIsNone(self.store.get('telegram_arm'))
+        self.assertEqual(self.store.get('last_trial')['result'],'ack_unverified')
+    @patch('niu.http')
+    def test_expired_confirmation_panel_rotates_nonce_preserves_permit(self,http):
+        arm=self.arm('acc-on',phase='confirm',created_at=niu.time.time()-90,expires_at=niu.time.time()+200,confirmed_until=niu.time.time()-1)
+        with patch.object(self.bot,'api'):
+            self.bot.control_panel(42)
+            self.bot.handle(self.cb('confirm',arm['nonce']))
+        a=self.store.get('telegram_arm')
+        self.assertEqual(a['phase'],'armed');self.assertNotEqual(a['nonce'],arm['nonce'])
+        self.assertEqual(a['expires_at'],arm['expires_at']);http.assert_not_called()
+    @patch('niu.http')
+    def test_control_callback_ack_failure_no_vehicle_requests(self,http):
+        arm=self.arm('acc-off',phase='confirm',confirmed_until=niu.time.time()+50)
+        with patch.object(self.bot,'api',side_effect=niu.APIError('network_timeout')):
+            self.bot.handle(self.cb('confirm',arm['nonce']))
+        http.assert_not_called();self.assertIsNone(self.store.get('last_trial'))
+
+    @patch('niu.http')
     def test_local_arm_creates_only_selected_action_no_write(self,http):
         import io,contextlib
         http.return_value=self.owner

@@ -27,7 +27,7 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-VERSION = '0.3.0-rc11d'
+VERSION = '0.3.0-rc11e'
 ROOT = Path(os.environ.get('NIU_ROOT', Path(__file__).resolve().parent))
 CFG = ROOT / 'config' / 'config.json'
 DATA = ROOT / 'data'
@@ -645,9 +645,18 @@ class Bot:
         if loc:self.api('sendLocation',{'chat_id':chat_id,'latitude':loc[1],'longitude':loc[2]})
     def control_reply(self,owner,text,buttons=None):
         try:self.api('sendMessage',{'chat_id':owner,'text':text,'reply_markup':{'inline_keyboard':buttons} if buttons else MENU})
-        except APIError as ex:raise APIError('control_telegram_delivery_failed',ex.status) from None
+        except APIError as ex:
+            LOG.warning('控车消息发送失败：%s (%s)',ex.kind,ex.status or '-')
+            raise APIError('control_telegram_delivery_failed',ex.status) from None
     def control_panel(self,owner):
-        arm=active_arm(self.store,self.niu,owner,'armed')
+        previous=self.store.get('last_trial')
+        if unresolved_trial(self.store):
+            self.control_reply(owner,'上次'+CONTROL_LABELS.get(previous.get('action'),'控车')+'结果待现场核对；不能重复发送。请恢复安全状态后处理未决记录。')
+            return
+        arm=active_arm(self.store,self.niu,owner,allow_expired_confirmation=True)
+        if arm and arm['phase']=='confirm':
+            # Explicit /control request starts a new read-only selection with a new nonce.
+            arm=rearm_control(self.store,arm)
         if not arm:
             self.control_reply(owner,'控车试验默认关闭。请本人在车旁通过 VPS 为指定动作创建5分钟单次授权。')
             return
@@ -660,7 +669,7 @@ class Bot:
         phase,nonce=match.groups()
         arm=active_arm(self.store,self.niu,owner,'confirm' if phase=='confirm' else 'armed' if phase=='select' else None)
         if not arm or not secrets.compare_digest(arm['nonce'],nonce):
-            self.control_reply(owner,'本次授权已过期、已使用或无效；未发送控制指令。');return
+            self.control_reply(owner,'本次按钮已过期、已使用或无效；本次点击未发送控制指令。请重新发送 /control 查看当前状态。');return
         if phase=='cancel':
             self.store.set('telegram_arm',None)
             self.control_reply(owner,'已取消现场控制授权，未发送指令。');return
@@ -673,16 +682,21 @@ class Bot:
             if phase=='select':
                 message='正在只读核对车辆状态，若数据较旧最多等待约60秒；不会发送控制指令。' if arm['action']=='acc-off' else '正在只读核对车辆上次上报，不等待刷新；目前尚未发送控制指令。'
                 self.control_reply(owner,message)
+                preflight_start=time.monotonic()
                 snap=telegram_preflight(self.niu,arm)
+                LOG.info('控车 %s 初次核验 %.2f 秒',arm['action'],time.monotonic()-preflight_start)
                 data_age=telemetry_age(snap)
-                now=time.time();expires=min(arm['expires_at'],now+30)
-                if expires<=now:raise APIError('trial_confirmation_expired')
-                arm=dict(arm,phase='confirm',nonce=secrets.token_hex(12),confirmed_until=expires)
-                self.store.set('telegram_arm',arm)
+                if arm['expires_at']<=time.time():raise APIError('trial_confirmation_expired')
+                arm=dict(arm,phase='confirm',nonce=secrets.token_hex(12))
                 label=CONTROL_LABELS[arm['action']]
                 safety={'seat':'确认车锁已锁定、未通电、座桶已关闭且活动范围安全。','acc-on':'确认车锁已锁定、未通电、座桶已关闭，不触碰油门。','acc-off':'确认已通电且静止。'}[arm['action']]
                 freshness='（旧上报不代表现场现状）' if data_age>TRIAL_MAX_AGE else ''
-                self.control_reply(owner,f'确认{label}？\n车辆上报：{data_age:.1f} 秒前{freshness}。\n本人必须仍在车旁，亲眼确认停车稳固、无人骑乘、未充电、周围安全。{safety}\n30秒内确认，执行前再次复核。',[[{'text':'本人在车旁，确认'+label,'callback_data':'ctl:confirm:'+arm['nonce']}],[{'text':'取消','callback_data':'ctl:cancel:'+arm['nonce']}]])
+                delivery_start=time.monotonic()
+                self.control_reply(owner,f'确认{label}？\n车辆上报：{data_age:.1f} 秒前{freshness}。\n本人必须仍在车旁，亲眼确认停车稳固、无人骑乘、未充电、周围安全。{safety}\n消息送达后最多60秒内确认（不超过授权到期 {local_time(arm["expires_at"])}），执行前再次复核。',[[{'text':'本人在车旁，确认'+label,'callback_data':'ctl:confirm:'+arm['nonce']}],[{'text':'取消','callback_data':'ctl:cancel:'+arm['nonce']}]])
+                now=time.time();expires=min(arm['expires_at'],now+TELEGRAM_CONFIRM_SECONDS)
+                LOG.info('控车 %s 确认消息发送 %.2f 秒；可用确认窗口 %.1f 秒',arm['action'],time.monotonic()-delivery_start,max(0,expires-now))
+                if expires<=now:raise APIError('trial_confirmation_expired')
+                self.store.set('telegram_arm',dict(arm,confirmed_until=expires))
                 return
             # This callback is the final explicit on-site confirmation. No future queued control.
             record=telegram_control_once(self.niu,arm,self.store)
@@ -690,10 +704,13 @@ class Bot:
             desc={'cloud_observed':'云端已观测到目标 ACC 状态，仍需现场核对。','ack_unverified':'云端已应答，实际动作仍需现场确认。','uncertain':'结果不明确，不得重发。'}[record['result']]
             self.control_reply(owner,CONTROL_LABELS[arm['action']]+'：'+desc+'\n请求耗时 '+str(record['http_elapsed_seconds'])+' 秒。'+('\n请恢复安全状态后，在 VPS 使用 trial-resolve 清除未决记录。' if record['result']!='cloud_observed' else ''))
         except APIError as ex:
-            if ex.kind=='control_telegram_delivery_failed':raise
+            if ex.kind=='control_telegram_delivery_failed':
+                if phase=='select':rearm_control(self.store,arm)
+                raise
             if ex.kind not in CONTROL_REJECTIONS and ex.kind not in ('cloud_retry_wait','query_cooldown'):
                 self.mark_failure(ex.kind,ex.status)
-            self.control_reply(owner,'本次试验已停止（'+CONTROL_REJECTIONS.get(ex.kind,AUTH_ALERTS.get(ex.kind,read_error_label(ex.kind,ex.status)))+'）。不会自动重发。')
+            retry=ex.kind in ('trial_confirmation_expired','control_execution_timeout') and rearm_control(self.store,arm)
+            self.control_reply(owner,'本次试验已停止（'+CONTROL_REJECTIONS.get(ex.kind,AUTH_ALERTS.get(ex.kind,read_error_label(ex.kind,ex.status)))+'）。不会自动重发。'+('\n未发送车辆指令；仍在车旁时重新发送 /control。' if retry else ''))
     def handle(self,update):
         callback=update.get('callback_query')
         if isinstance(callback,dict):
@@ -703,6 +720,9 @@ class Bot:
             try:self.api('answerCallbackQuery',{'callback_query_id':qid})
             except APIError as ex:
                 # Expired callback IDs must not cause endless replay after restart.
+                if data.startswith('ctl:'):
+                    LOG.warning('控车按钮应答失败：%s (%s)，不执行本次点击',ex.kind,ex.status or '-')
+                    return
                 if ex.status==400:return
                 raise
             if data.startswith('ctl:'):self.control_callback(data,msg['chat']['id'])
@@ -729,8 +749,11 @@ class Bot:
                     if self.offset is not None and uid<self.offset:continue
                     try:self.handle(update)
                     except APIError as ex:
-                        if ex.status not in (400,403):raise
-                        LOG.warning('Telegram 单条消息拒绝（%s），跳过该只读请求',ex.status)
+                        if ex.kind=='control_telegram_delivery_failed':
+                            LOG.warning('控车消息送达不明，跳过本次 Telegram 更新，不重放；实际结果以未决记录和现场核对为准')
+                        elif ex.status in (400,403):
+                            LOG.warning('Telegram 单条消息拒绝（%s），跳过该请求',ex.status)
+                        else:raise
                     self.store.set('offset',uid+1); self.offset=uid+1
                 delay=2
             except APIError as ex:
@@ -916,8 +939,10 @@ def stale_seat_cli():
         finally:store.close()
 
 CONTROL_LABELS={'seat':'打开座桶','acc-on':'开机','acc-off':'关机'}
-CONTROL_REJECTIONS={'control_precondition_failed':'车辆状态不符合条件','trial_confirmation_expired':'授权或确认已过期','vehicle_changed':'车辆身份已变化','previous_trial_unresolved':'上次试验未完成现场核对','control_auth_not_ready':'授权未就绪','control_wait_timeout':'等待新上报超时','control_not_allowed':'动作不允许'}
+CONTROL_REJECTIONS={'control_precondition_failed':'车辆状态不符合条件','trial_confirmation_expired':'授权或确认已过期','vehicle_changed':'车辆身份已变化','previous_trial_unresolved':'上次试验未完成现场核对','control_auth_not_ready':'授权未就绪','control_wait_timeout':'等待新上报超时','control_execution_timeout':'最终车况核验超时','control_not_allowed':'动作不允许'}
 TELEGRAM_ARM_SECONDS=300
+TELEGRAM_CONFIRM_SECONDS=60
+TELEGRAM_EXEC_SECONDS=30
 
 def unresolved_trial(store):
     previous=store.get('last_trial')
@@ -926,7 +951,7 @@ def unresolved_trial(store):
 def vehicle_digest(sn):
     return hashlib.sha256(sn.encode()).hexdigest()
 
-def active_arm(store,api,owner,phase=None):
+def active_arm(store,api,owner,phase=None,allow_expired_confirmation=False):
     arm=store.get('telegram_arm');now=time.time()
     if not isinstance(arm,dict) or not api.auth_cache or arm.get('binding')!=api.auth_cache.binding or arm.get('owner')!=owner or arm.get('action') not in CONTROL_LABELS:return None
     if arm.get('phase') not in ('armed','confirm') or phase and arm['phase']!=phase:return None
@@ -935,7 +960,16 @@ def active_arm(store,api,owner,phase=None):
     if type(end) not in (int,float) or type(created) not in (int,float) or not created<=now<end<=created+TELEGRAM_ARM_SECONDS:return None
     if arm['phase']=='confirm':
         c=arm.get('confirmed_until')
-        if type(c) not in (int,float) or not now<c<=end or c-now>30:return None
+        if type(c) not in (int,float) or not created<c<=end or c-now>TELEGRAM_CONFIRM_SECONDS:return None
+        if c<=now and not allow_expired_confirmation:return None
+    return arm
+
+def rearm_control(store,arm):
+    # Re-open only a read-only selection, within the original permit. Never send or extend.
+    if time.time()>=arm['expires_at'] or unresolved_trial(store):return None
+    arm=dict(arm,phase='armed',nonce=secrets.token_hex(12))
+    arm.pop('confirmed_until',None)
+    store.set('telegram_arm',arm)
     return arm
 
 def telegram_arm_cli(action,owner=None):
@@ -995,23 +1029,26 @@ def telegram_control_once(api,arm,store):
     action=arm.get('action')
     if action not in CONTROL_LABELS:raise APIError('control_not_allowed')
     if unresolved_trial(store):raise APIError('previous_trial_unresolved')
-    # The validated callback already consumed its arm; enforce deadline again at wire send.
+    # Human confirmation and final read-only execution have independent budgets.
+    # Overall permit expiry still caps execution. No delayed queue or automatic send.
     wall=time.time();limit=min(arm['expires_at'],arm['confirmed_until'])
-    if not wall<limit or limit-wall>30:raise APIError('trial_confirmation_expired')
-    deadline=time.monotonic()+limit-wall
+    if not wall<limit or limit-wall>TELEGRAM_CONFIRM_SECONDS:raise APIError('trial_confirmation_expired')
+    begin=time.monotonic();deadline=begin+min(TELEGRAM_EXEC_SECONDS,arm['expires_at']-wall)
     sn,v=api.owner_vehicle()
     if vehicle_digest(sn)!=arm['vehicle']:raise APIError('vehicle_changed')
     snap=api.snapshot_for(sn,v)
-    if telegram_control_reasons(snap,action):raise APIError('control_precondition_failed')
     now=time.monotonic()
-    if now>=deadline:raise APIError('trial_confirmation_expired')
+    LOG.info('控车 %s 最终核验 %.2f 秒',action,now-begin)
+    if now>=deadline:raise APIError('control_execution_timeout')
+    if telegram_control_reasons(snap,action):raise APIError('control_precondition_failed')
     if not api.token or now>=api.expires or now<api.read_after:raise APIError('control_auth_not_ready')
     before=parse_time(snap['data'].get('infoTimestamp'))
     record={'action':action,'mode':'telegram_onsite','time':utc_now(),'result':'pending','data_age_seconds':round(telemetry_age(snap),1)}
     store.set('last_trial',record)
     start=time.monotonic()
     if start>=deadline or telegram_control_reasons(snap,action):
-        record['result']='cancelled_before_send';store.set('last_trial',record);raise APIError('control_precondition_failed')
+        record['result']='cancelled_before_send';store.set('last_trial',record)
+        raise APIError('control_execution_timeout' if start>=deadline else 'control_precondition_failed')
     try:
         resp=http('https://app-api.niu.com/v5/cmd/creat','POST',{'sn':sn,'type':TRIAL_COMMANDS[action]},headers={'token':api.token,'User-Agent':UA},timeout=15)
         record['result']='ack_unverified' if type(resp.get('status')) is int and resp['status']==0 else 'uncertain'
