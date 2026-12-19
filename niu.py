@@ -1,4 +1,4 @@
-"""NIU Monitor 0.3.0-rc11a: owner-only, read-only cloud client and Telegram bot."""
+"""NIU Monitor 0.3.0-rc11b: owner-only, read-only cloud client and Telegram bot."""
 import argparse
 import contextlib
 import datetime as dt
@@ -26,7 +26,7 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-VERSION = '0.3.0-rc11a'
+VERSION = '0.3.0-rc11b'
 ROOT = Path(os.environ.get('NIU_ROOT', Path(__file__).resolve().parent))
 CFG = ROOT / 'config' / 'config.json'
 DATA = ROOT / 'data'
@@ -786,6 +786,80 @@ def trial_cli(action):
         print('试验结果：',result,'；必须现场检查车辆。HTTP成功不等于动作成功。')
         if result!='cloud_observed':print('不要重复发送。现场核对并恢复车辆安全状态后，才可使用 trial-resolve 清除未决记录。')
 
+# Separate one-shot on-site seat-latch experiment; NOT a relaxation of control-trial.
+# Stale telemetry is an experiment input, not evidence that the scene is safe.
+STALE_SEAT_MAX_AGE=1200
+STALE_SEAT_CONFIRM_SECONDS=30
+
+def stale_seat_reasons(s,now=None):
+    now=now or dt.datetime.now(dt.timezone.utc)
+    m=s['data'];stamp=parse_time(m.get('infoTimestamp'))
+    age=(now-stamp).total_seconds() if stamp else None
+    reasons=[]
+    model=s.get('model')
+    if not isinstance(model,str) or not model.startswith('FX 风速'):reasons.append('仅限已现场验收的 FX 风速车型')
+    if age is None or not TRIAL_MAX_AGE<age<=STALE_SEAT_MAX_AGE:reasons.append('试验要求有效上报时间超过30秒且不超过20分钟')
+    if boolean(m.get('isConnected'),'yes','no')!='yes':reasons.append('云端在线状态不明')
+    if numeric(m.get('nowSpeed'))!=0:reasons.append('上次上报速度不是明确的0')
+    if boolean(m.get('isCharging'),'yes','no')!='no':reasons.append('上次上报未确认未充电')
+    if boolean(m.get('isAccOn'),'yes','no')!='no':reasons.append('上次上报未确认未通电')
+    if boolean(m.get('lockStatus'),'yes','no')!='yes':reasons.append('上次上报未确认车锁已锁定')
+    return reasons,age
+
+def stale_seat_once(api,confirmed_sn,store,deadline):
+    previous=store.get('last_trial')
+    if isinstance(previous,dict) and previous.get('result') in ('pending','uncertain','ack_unverified'):
+        raise APIError('previous_trial_unresolved')
+    if time.monotonic()>=deadline:raise APIError('trial_confirmation_expired')
+    sn,v=api.owner_vehicle()
+    if sn!=confirmed_sn:raise APIError('vehicle_changed')
+    snap=api.snapshot_for(sn,v)
+    reasons,age=stale_seat_reasons(snap)
+    if reasons:
+        print('试验未发送：'+'；'.join(reasons),flush=True)
+        raise APIError('stale_seat_precondition_failed')
+    now=time.monotonic()
+    if now>=deadline:raise APIError('trial_confirmation_expired')
+    if not api.token or now>=api.expires or now<api.read_after:raise APIError('control_auth_not_ready')
+    record={'action':'seat','mode':'stale_seat_local','time':utc_now(),'result':'pending','data_age_seconds':round(age,1)}
+    store.set('last_trial',record)
+    start=time.monotonic()
+    # Hard-coded previously observed seat latch command; no power action or retry.
+    try:
+        resp=http('https://app-api.niu.com/v5/cmd/creat','POST',{'sn':sn,'type':'cushion_lock_on'},headers={'token':api.token,'User-Agent':UA},timeout=15)
+        record['result']='ack_unverified' if type(resp.get('status')) is int and resp['status']==0 else 'uncertain'
+        if resp.get('status') in (20021,'20021'):
+            api.read_after=time.monotonic()+1800;api.persist_auth()
+    except APIError as ex:
+        record['result']='uncertain'
+        if ex.status==429:
+            api.read_after=time.monotonic()+1800;api.persist_auth()
+        elif ex.status in (401,403):api.invalidate()
+    record['http_elapsed_seconds']=round(time.monotonic()-start,3)
+    store.set('last_trial',record)
+    return record
+
+def stale_seat_cli():
+    if os.environ.get('NIU_ENABLE_STALE_SEAT_TRIAL')!='1' or not sys.stdin.isatty() or not sys.stdout.isatty():raise APIError('local_interactive_trial_disabled')
+    with exclusive():
+        api=Niu(read_config(),local_auth_cache());store=Store()
+        try:
+            previous=store.get('last_trial')
+            if isinstance(previous,dict) and previous.get('result') in ('pending','uncertain','ack_unverified'):raise APIError('previous_trial_unresolved')
+            sn,v=api.owner_vehicle();snap=api.snapshot_for(sn,v)
+            reasons,age=stale_seat_reasons(snap)
+            print(control_report(snap))
+            print('旧上报座桶试验：' + ('；'.join(reasons) if reasons else f'上次上报 {age:.1f} 秒前（不代表现场现状）'))
+            if reasons:raise APIError('stale_seat_precondition_failed')
+            print('仅限本人在自己的车辆旁，亲眼确认停车稳固、车辆锁定、未通电、未充电、无人骑乘、座桶已关闭，周围与座桶活动范围无人员障碍。')
+            print('旧数据不是现场安全证据。此试验仅测试座桶打开，不开机、不关机，最多发送一次。确认后30秒内复核及发送，数据变新则取消。')
+            confirm_keyword('STALESEAT')
+            deadline=time.monotonic()+STALE_SEAT_CONFIRM_SECONDS
+            result=stale_seat_once(api,sn,store,deadline)
+            print(f'试验结果：{result["result"]}；发送前上报年龄：{result["data_age_seconds"]:.1f} 秒；HTTP 请求耗时：{result["http_elapsed_seconds"]:.3f} 秒')
+            print('请现场观察座桶是否打开及实际打开耗时。不要重复发送；恢复安全状态后使用 trial-resolve 清除未决记录。')
+        finally:store.close()
+
 def trial_resolve():
     if not sys.stdin.isatty() or not sys.stdout.isatty():raise APIError('interactive_required')
     with exclusive():
@@ -948,7 +1022,7 @@ def main():
     os.umask(0o077)
     logging.basicConfig(level=logging.INFO,format='%(asctime)s %(levelname)s %(message)s')
     p=argparse.ArgumentParser();sub=p.add_subparsers(dest='command',required=True)
-    for name in ('configure','check','run','control-check','trial-resolve','auth-status','authorize','refresh-trial','prepare-compose','telemetry-watch'):sub.add_parser(name)
+    for name in ('configure','check','run','control-check','trial-resolve','auth-status','authorize','refresh-trial','prepare-compose','telemetry-watch','stale-seat-trial'):sub.add_parser(name)
     sub.add_parser('control-trial').add_argument('action',choices=tuple(TRIAL_COMMANDS))
     for name in ('backup','restore'):sub.add_parser(name).add_argument('file')
     a=p.parse_args()
@@ -968,6 +1042,7 @@ def main():
         elif a.command=='refresh-trial':refresh_trial()
         elif a.command=='control-trial':trial_cli(a.action)
         elif a.command=='trial-resolve':trial_resolve()
+        elif a.command=='stale-seat-trial':stale_seat_cli()
         else:
             with exclusive():
                 c=read_config();store=Store()

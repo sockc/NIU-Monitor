@@ -618,4 +618,57 @@ class TelemetryWatchTest(unittest.TestCase):
         with contextlib.redirect_stdout(out):niu.watch_telemetry(api,1)
         self.assertIn('有效样本 0/1',out.getvalue());self.assertIn('30秒内样本 0 次',out.getvalue())
 
+
+
+class StaleSeatTrialTest(unittest.TestCase):
+    def setUp(self):
+        import datetime as dt
+        from unittest.mock import Mock
+        self.now=dt.datetime.now(dt.timezone.utc)
+        self.snap={'model':'FX 风速 幻影紫','data':{'infoTimestamp':int((self.now.timestamp()-180)*1000),'nowSpeed':0,'isConnected':True,'isCharging':False,'isAccOn':False,'lockStatus':1}}
+        self.api=Mock();self.api.owner_vehicle.return_value=('vehicle0',{});self.api.snapshot_for.return_value=self.snap;self.api.token='token';self.api.expires=niu.time.monotonic()+300;self.api.read_after=0
+        self.store=Mock();self.state={};self.store.get.side_effect=lambda k:self.state.get(k);self.store.set.side_effect=lambda k,v:self.state.update({k:dict(v)})
+    def test_strict_normal_control_age_unchanged(self):
+        for action in ('seat','acc-on','acc-off'):self.assertTrue(niu.control_reasons(self.snap,action,self.now))
+        self.assertEqual(niu.stale_seat_reasons(self.snap,self.now)[0],[])
+    @patch('niu.http')
+    def test_exact_seat_single_send_pending_and_ack(self,http):
+        def response(*args,**kw):
+            self.assertEqual(self.state['last_trial']['result'],'pending')
+            self.assertEqual(args[2],{'sn':'vehicle0','type':'cushion_lock_on'})
+            self.assertEqual(kw['timeout'],15)
+            return {'status':0}
+        http.side_effect=response
+        rec=niu.stale_seat_once(self.api,'vehicle0',self.store,niu.time.monotonic()+30)
+        self.assertEqual(rec['result'],'ack_unverified');self.assertGreater(rec['data_age_seconds'],30);self.assertEqual(http.call_count,1)
+        with self.assertRaisesRegex(niu.APIError,'previous_trial_unresolved'):niu.stale_seat_once(self.api,'vehicle0',self.store,niu.time.monotonic()+30)
+        self.assertEqual(http.call_count,1)
+    @patch('niu.http')
+    def test_fresh_old_future_unknown_and_unsafe_never_send(self,http):
+        import contextlib,io
+        for changes in [{'infoTimestamp':int(self.now.timestamp()*1000)},{'infoTimestamp':int((self.now.timestamp()-1300)*1000)},{'infoTimestamp':int((self.now.timestamp()+100)*1000)},{'infoTimestamp':0},{'nowSpeed':1},{'nowSpeed':None},{'isConnected':False},{'isCharging':True},{'isAccOn':True},{'lockStatus':0},{'lockStatus':None}]:
+            self.api.snapshot_for.return_value=dict(self.snap,data=dict(self.snap['data'],**changes))
+            with contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaisesRegex(niu.APIError,'stale_seat_precondition_failed'):niu.stale_seat_once(self.api,'vehicle0',self.store,niu.time.monotonic()+30)
+        http.assert_not_called();self.assertEqual(self.state,{})
+    @patch('niu.http')
+    def test_identity_deadline_and_auth_rechecked(self,http):
+        with self.assertRaisesRegex(niu.APIError,'vehicle_changed'):niu.stale_seat_once(self.api,'different',self.store,niu.time.monotonic()+30)
+        with self.assertRaisesRegex(niu.APIError,'trial_confirmation_expired'):niu.stale_seat_once(self.api,'vehicle0',self.store,niu.time.monotonic()-1)
+        self.api.read_after=niu.time.monotonic()+300
+        with self.assertRaisesRegex(niu.APIError,'control_auth_not_ready'):niu.stale_seat_once(self.api,'vehicle0',self.store,niu.time.monotonic()+30)
+        http.assert_not_called()
+    @patch('niu.http')
+    def test_timeout_unresolved(self,http):
+        http.side_effect=niu.APIError('network_timeout')
+        r=niu.stale_seat_once(self.api,'vehicle0',self.store,niu.time.monotonic()+30)
+        self.assertEqual(r['result'],'uncertain');self.assertEqual(http.call_count,1)
+        with self.assertRaisesRegex(niu.APIError,'previous_trial_unresolved'):niu.stale_seat_once(self.api,'vehicle0',self.store,niu.time.monotonic()+30)
+        self.assertEqual(http.call_count,1)
+    @patch('niu.http')
+    def test_no_default_or_telegram_access(self,http):
+        with patch.dict(__import__('os').environ,{'NIU_ENABLE_STALE_SEAT_TRIAL':'0'}):
+            with self.assertRaisesRegex(niu.APIError,'local_interactive_trial_disabled'):niu.stale_seat_cli()
+        self.assertNotIn('stale-seat-trial',niu.ACTIONS);self.assertNotIn('seat',niu.ACTIONS);http.assert_not_called()
+
 if __name__=="__main__":unittest.main()
