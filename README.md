@@ -1,4 +1,4 @@
-# NIU Monitor V0.3.0-RC7（只读 Bot + 本地试验候选版）
+# NIU Monitor V0.3.0-RC8（只读 Bot + 本地试验候选版）
 
 在个人 VPS 上通过 Telegram 查询本人小牛车辆。无需公网入站端口，无需手机安装额外客户端。官方微信负责实时报警；Bot 不处理报警且仍然只读。RC1 增加默认关闭、仅 VPS 交互终端可启用的单次实车试验；未验证的动作不会出现在 Telegram。
 
@@ -13,7 +13,8 @@ python3 niu.py configure
 # 确认官方小牛 App 登录正常后，才可进行单次手动授权
 python3 niu.py authorize
 python3 niu.py check
-export NIU_UID=$(id -u) NIU_GID=$(id -g)
+python3 niu.py prepare-compose
+unset NIU_UID NIU_GID
 docker compose up -d --build
 docker compose logs -f
 ```
@@ -40,7 +41,8 @@ python3 niu.py restore /path/to/niu.gpg
 # 迁移不包含 Token；官方 App 正常时才手动授权
 python3 niu.py authorize
 python3 niu.py check
-export NIU_UID=$(id -u) NIU_GID=$(id -g)
+python3 niu.py prepare-compose
+unset NIU_UID NIU_GID
 docker compose up -d --build
 ```
 恢复拒绝覆盖非空配置/数据库或既有授权缓存。旧服务器本机的授权状态、上一次云端成功时间和通知去重状态不会随恢复生效，未决控制试验记录仍保留。迁移不能用来绕开账号风控或限流；请在账号限制解除之后再迁移授权。Bot Token 与白名单可沿用；小牛可能限制异地 IP 登录。若迁移失败，先停新机再启动旧机。单机文件锁防止在同一数据目录运行多个实例，不能检测跨机器实例。
@@ -58,7 +60,8 @@ cd ~/NIU-Monitor
 docker compose stop
 git pull --ff-only
 python3 -m unittest discover -s tests -v
-export NIU_UID=$(id -u) NIU_GID=$(id -g)
+python3 niu.py prepare-compose
+unset NIU_UID NIU_GID
 docker compose up -d --build
 docker compose logs --tail=50
 ```
@@ -129,3 +132,11 @@ FX 风速实机验收：2026-12-19 国内服返回 access token 约 7 天、refr
 - 每次只发一次 refresh token 请求，发送前持久化尝试时间并清除旧凭据；失败或中断后不自动重试、不回退密码登录。成功后还需一次只读车主核验；仅验证成功后向白名单私聊发送成功通知。响应成功但读取失败时按普通读错误处理，不再次续期；异常短有效期或后续凭据不可用则停止自动续期，提示人工核对。
 - 本地 `auth-status` 和 Telegram `/health` 显示续期候选时间、最近尝试时间；Telegram 显示实际运行开关。所有输出脱敏，不显示任何凭据。迁移备份不包含授权缓存，恢复时也清除旧机的续期通知状态。
 - Telegram 仍只读，官方微信负责报警，车辆控制策略不变。自动续期的长期实测及 GPG 实机迁移验收仍待完成。
+
+## RC8 网络读取与容器身份
+
+- 普通只读请求的连接、DNS、超时、JSON 解析或 HTTP 5xx 错误采用连续失败退避 30、60、120、240、300 秒；成功读取后清零。仍处于有效退避期时容器重启会保留倒计时和次数。TLS 错误、未知业务错误仍采用原 300 秒保护。小牛账号风控、认证失败及续期失败策略不变，仍然不重试认证、不回退密码。日志分类脱敏，不输出 URL、响应或凭据。
+- `/health` 显示最近失败原因，普通读查询处于退避时显示剩余秒数；最近失败记录在恢复后仍可查询，不代表当前仍然异常。健康检查本身不访问小牛云端。
+- 升级或首次安装/服务器迁移后，使用实际运行服务的普通用户，停止 Bot，执行 `python3 niu.py prepare-compose`。本地 .env 持久化 UID/GID，保留其他简单设置（例如 NIU_AUTO_REFRESH），权限 0600。复杂或多行定义拒绝自动编辑，需人工检查；不会改变已有文件属主、权限或授权缓存。
+- 接着执行 `unset NIU_UID NIU_GID` 后启动 Compose，避免终端变量覆盖 .env。重新登录 SSH 后不必重复 export；迁移新服务器需按新用户 UID/GID 再生成 .env。若准备阶段发现属主或权限不符，先核对运行用户及文件，不使用 root 容器或 chmod 777 来绕过保护。
+- 车辆控制、报警渠道、自动续期的调度和失败保护沿用 RC7。自动续期首次定时执行及真实跨服务器备份仍需验收。

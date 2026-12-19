@@ -1,4 +1,4 @@
-"""NIU Monitor 0.3.0-rc7: owner-only, read-only cloud client and Telegram bot."""
+"""NIU Monitor 0.3.0-rc8: owner-only, read-only cloud client and Telegram bot."""
 import argparse
 import contextlib
 import datetime as dt
@@ -11,6 +11,10 @@ import math
 import os
 import re
 import signal
+import socket
+import ssl
+import stat
+from http.client import HTTPException
 import sqlite3
 import subprocess
 import sys
@@ -22,7 +26,7 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-VERSION = '0.3.0-rc7'
+VERSION = '0.3.0-rc8'
 ROOT = Path(os.environ.get('NIU_ROOT', Path(__file__).resolve().parent))
 CFG = ROOT / 'config' / 'config.json'
 DATA = ROOT / 'data'
@@ -40,6 +44,15 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 OPENER = urllib.request.build_opener(NoRedirect())
+
+TRANSPORT_ERRORS={'network_timeout','network_dns_error','network_connection_error','network_tls_error','response_json_error','network_or_json_error'}
+TRANSIENT_READ_ERRORS={'network_timeout','network_dns_error','network_connection_error','response_json_error','network_or_json_error'}
+def transport_error(ex):
+    reason=ex.reason if isinstance(ex,urllib.error.URLError) else ex
+    if isinstance(reason,(TimeoutError,socket.timeout)):return 'network_timeout'
+    if isinstance(reason,socket.gaierror):return 'network_dns_error'
+    if isinstance(reason,ssl.SSLError):return 'network_tls_error'
+    return 'network_connection_error'
 
 def http(url, method='GET', payload=None, headers=None, form=False, timeout=25):
     headers = dict(headers or {})
@@ -59,8 +72,12 @@ def http(url, method='GET', payload=None, headers=None, form=False, timeout=25):
             return value
     except urllib.error.HTTPError as ex:
         raise APIError('http_error', ex.code) from None
-    except (OSError, ValueError):
-        raise APIError('network_or_json_error') from None
+    except (json.JSONDecodeError,UnicodeError):
+        raise APIError('response_json_error') from None
+    except (OSError,HTTPException) as ex:
+        raise APIError(transport_error(ex)) from None
+    except ValueError:
+        raise APIError('invalid_response') from None
 
 def secure_dir(p):
     p.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -232,7 +249,7 @@ class Niu:
             r=http('https://account.niu.com/v3/api/oauth2/token','POST',{'account':self.c['account'],'password':hashlib.md5(self.c['password'].encode()).hexdigest(),'grant_type':'password','scope':'base','app_id':'niu_ktdrr960'},form=True)
             t=token_response(r)
         except APIError as ex:
-            self.next_login=time.monotonic()+(60 if ex.kind=='network_or_json_error' else 300)
+            self.next_login=time.monotonic()+(60 if ex.kind in TRANSPORT_ERRORS else 300)
             if ex.status in (429,20021) or ex.kind=='login_rate_limited':self.read_after=time.monotonic()+1800
             self.persist_auth();raise
         self.store_token(t)
@@ -437,6 +454,14 @@ def allowed(msg, owners):
 
 PROBE_INTERVAL=1800
 FAILURE_RETRY=300
+READ_RETRY_STEPS=(30,60,120,240,300)
+
+def transient_read_error(kind,status=None):
+    return kind in TRANSIENT_READ_ERRORS or kind=='http_error' and type(status) is int and 500<=status<=599
+
+def read_error_label(kind,status=None):
+    labels={'network_timeout':'网络请求超时','network_dns_error':'DNS 解析失败','network_connection_error':'网络连接异常','network_tls_error':'TLS 证书或握手异常','response_json_error':'云端响应无法解析','network_or_json_error':'网络或响应解析异常（旧记录）','cloud_read_paused':'云端限流','cloud_access_restricted':'云端访问受限','manual_authorization_required':'需要人工授权','refresh_failed':'续期失败或中断','business_error':'云端业务错误','invalid_data':'云端数据格式异常','owner_required':'车主身份未确认','vehicle_missing':'车辆不存在','invalid_response':'云端响应结构错误','response_too_large':'云端响应过大','http_error':'HTTP 请求错误'}
+    return labels.get(kind,'未分类错误')+(f'（HTTP {status}）' if type(status) is int and 100<=status<=599 else '')
 AUTH_ALERTS={
     'manual_authorization_required':'Token 未授权、过期或已被云端拒绝。小牛请求已暂停；请先检查官方 App，再在 VPS 查看授权状态；如有续期凭据可手动试验，否则仅在账号正常时授权。',
     'cloud_access_restricted':'小牛云端拒绝访问，已暂停请求。请检查官方 App 或联系官方客服，不要反复授权。',
@@ -450,7 +475,12 @@ class Bot:
     def __init__(self,c,store,auth_cache=None,auto_refresh=False):
         self.auto_refresh=auto_refresh;self.c=c; self.store=store; self.niu=Niu(c,auth_cache); self.url='https://api.telegram.org/bot'+c['telegram_token']+'/'
         self.offset=store.get('offset'); self.last_query=0; self.cache=None
-        self.next_probe=0;self.retry_after=0;self.started=utc_now();self.alert_retry={};self.verified=False
+        self.next_probe=0;self.retry_after=0;self.started=utc_now();self.alert_retry={};self.verified=False;self.read_failure_streak=0
+        previous=store.get('cloud_health')
+        if isinstance(previous,dict) and isinstance(previous.get('state'),str) and transient_read_error(previous['state'],previous.get('status')):
+            end=previous.get('retry_until');count=previous.get('consecutive_failures');wall=time.time()
+            if type(end) in (int,float) and 0<end-wall<=301 and type(count) is int and 1<=count<=len(READ_RETRY_STEPS):
+                self.retry_after=time.monotonic()+end-wall;self.next_probe=self.retry_after;self.read_failure_streak=count
     def api(self,method,params):
         if method not in ('getUpdates','sendMessage','getMe','answerCallbackQuery','editMessageText','sendLocation'):raise APIError('telegram_method_not_allowed')
         r=http(self.url+method,'POST',params,timeout=45)
@@ -464,18 +494,26 @@ class Bot:
             if isinstance(incident,dict) and incident.get('kind')=='cloud_access_restricted':return 'cloud_access_restricted'
             return 'manual_authorization_required'
         return None
-    def mark_failure(self,kind):
+    def mark_failure(self,kind,status=None):
         self.cache=None;self.verified=False
-        self.store.set('cloud_health',{'state':kind,'checked_at':utc_now()})
-        self.retry_after=time.monotonic()+FAILURE_RETRY
-        self.next_probe=self.retry_after
+        record={'state':kind,'checked_at':utc_now()}
+        if type(status) is int:record['status']=status
+        if transient_read_error(kind,status):
+            self.read_failure_streak=min(self.read_failure_streak+1,len(READ_RETRY_STEPS))
+            delay=READ_RETRY_STEPS[self.read_failure_streak-1]
+            record.update(retry_until=time.time()+delay,consecutive_failures=self.read_failure_streak)
+        else:
+            self.read_failure_streak=0;delay=FAILURE_RETRY
+        self.store.set('cloud_health',record);self.store.set('cloud_last_failure',record)
+        self.retry_after=time.monotonic()+delay;self.next_probe=self.retry_after
+        LOG.warning('云端读取/状态异常：%s (%s)，读取退避 %s 秒',kind,status if type(status) is int else '-',delay)
         if kind in AUTH_ALERTS:
             existing=self.store.get('auth_incident')
             if not isinstance(existing,dict) or existing.get('kind')!=kind:
                 self.store.set('auth_incident',{'kind':kind,'sent':[]})
         elif self.auth_problem() is None:self.store.set('auth_incident',None)
     def mark_success(self):
-        now=utc_now();self.verified=True
+        now=utc_now();self.verified=True;self.read_failure_streak=0
         self.store.set('cloud_health',{'state':'ok','checked_at':now})
         self.store.set('cloud_last_success',now)
         self.store.set('auth_incident',None)
@@ -493,7 +531,7 @@ class Bot:
         if now-self.last_query>=15 or self.cache is None:
             self.cache=None;self.last_query=now
             try:self.cache=self.niu.snapshot()
-            except APIError as ex:self.mark_failure(ex.kind);raise
+            except APIError as ex:self.mark_failure(ex.kind,ex.status);raise
             self.mark_success()
         return self.cache
     def maybe_auto_refresh(self):
@@ -502,7 +540,7 @@ class Bot:
         if due is None or time.time()<due or now<max(self.retry_after,self.niu.next_login,self.niu.read_after):return False
         # Fresh owner read before any authentication request: no refresh after rejection.
         try:self.niu.owner_vehicle()
-        except APIError as ex:self.mark_failure(ex.kind);return True
+        except APIError as ex:self.mark_failure(ex.kind,ex.status);return True
         # Discard cached vehicle response from previous auth generation.
         self.cache=None;self.verified=False
         self.niu.allow_refresh=True
@@ -518,7 +556,7 @@ class Bot:
         self.alert_retry={k:v for k,v in self.alert_retry.items() if k[0]!='refresh_notice'}
         self.store.set('refresh_notice',{'attempt':self.niu.last_refresh_at,'verified':False,'review':self.niu.refresh_result=='review_required','sent':[]})
         try:self.niu.owner_vehicle()
-        except APIError as ex:self.mark_failure(ex.kind)
+        except APIError as ex:self.mark_failure(ex.kind,ex.status)
         else:self.mark_success()
         return True
     def heartbeat(self):
@@ -532,7 +570,7 @@ class Bot:
                 if not isinstance(incident,dict) or incident.get('kind')!=problem:self.mark_failure(problem)
             elif now>=self.next_probe and now>=self.retry_after:
                 try:self.niu.owner_vehicle()
-                except APIError as ex:self.mark_failure(ex.kind)
+                except APIError as ex:self.mark_failure(ex.kind,ex.status)
                 else:self.mark_success()
         self.notify_incident()
         self.notify_refresh()
@@ -563,6 +601,8 @@ class Bot:
                  '本地 Token 有效；尚无本次有效验证或查询失败')
         now=time.monotonic()
         ttl=math.ceil(max(0,self.niu.expires-now)) if self.niu.token else 0
+        failure=self.store.get('cloud_last_failure')
+        last_failure=(read_error_label(failure.get('state'),failure.get('status'))+' · '+local_time(failure.get('checked_at'))) if isinstance(failure,dict) and isinstance(failure.get('state'),str) else '暂无记录'
         return '\n'.join(['NIU Monitor '+VERSION+' · 服务状态',
             'Telegram：运行中','小牛：'+current,
             'Token 本地剩余：'+str(ttl//60)+' 分 '+str(ttl%60)+' 秒',
@@ -573,6 +613,7 @@ class Bot:
             '最近续期尝试：'+local_time(self.niu.last_refresh_at)+'（北京时间）',
             '请求暂停剩余：'+str(math.ceil(max(0,self.niu.read_after-now,self.retry_after-now)))+' 秒',
             '最近云端成功：'+local_time(self.store.get('cloud_last_success'))+'（北京时间）',
+            '最近失败：'+last_failure,
             '云端检查：低频只读；自动密码登录关闭',
             '车辆控制：Telegram 未开放','本次启动：'+local_time(self.started)+'（北京时间）',
             '本页不主动请求小牛云端。'])
@@ -595,7 +636,9 @@ class Bot:
             elif action=='service':out=format_service(snap)
             elif action=='details':out=format_status(snap)
             else:out=format_panel(snap)
-        except APIError as ex:out=AUTH_ALERTS.get(ex.kind,'暂时无法查询车辆（'+ex.kind+'）。请稍后再试。')
+        except APIError as ex:
+            if ex.kind=='cloud_retry_wait':out='云端暂时无法读取，约 '+str(math.ceil(max(0,self.retry_after-time.monotonic())))+' 秒后恢复查询尝试。'
+            else:out=AUTH_ALERTS.get(ex.kind,'暂时无法查询车辆（'+read_error_label(ex.kind,ex.status)+'）。请稍后再试。')
         self.reply_panel(chat_id,out,None if loc else msg)
         if loc:self.api('sendLocation',{'chat_id':chat_id,'latitude':loc[1],'longitude':loc[2]})
     def handle(self,update):
@@ -784,6 +827,43 @@ def refresh_trial():
         print('续期响应已通过本地检查并保存；请先检查官方 App 是否仍正常，再用 check 验证云端。')
         print_auth_meta(api)
 
+def prepare_compose():
+    """Persist host account identity for Compose; no credential or API changes."""
+    uid,gid=os.getuid(),os.getgid()
+    if uid==0:raise ValueError('请使用实际运行 NIU Monitor 的普通用户执行 prepare-compose')
+    with exclusive():
+        read_config()
+        for path in (CFG.parent,CFG,DATA,DATA/'instance.lock',DB,DATA/'auth-cache.json',DATA/'niu.db-wal',DATA/'niu.db-shm',DATA/'niu.db-journal'):
+            if path.is_symlink():raise ValueError('拒绝符号链接：'+path.name)
+            if not path.exists():continue
+            st=path.stat()
+            if st.st_uid!=uid or st.st_mode & 0o077:raise ValueError('文件属主或权限不匹配：'+path.name+'；请先核对，不自动修改')
+            if not (stat.S_ISREG(st.st_mode) or path in (CFG.parent,DATA) and stat.S_ISDIR(st.st_mode)):raise ValueError('文件类型不正确：'+path.name)
+        env=ROOT/'.env'
+        if env.is_symlink() or env.exists() and (not env.is_file() or env.stat().st_uid!=uid):raise ValueError('.env 必须为当前用户的普通文件')
+        # Preserve unrelated simple dotenv entries; reject complex definitions rather
+        # than guess or overwrite the operator's settings.
+        body=env.read_text() if env.exists() else ''
+        updated=compose_env_text(body,uid,gid)
+        atomic_write(env,updated.encode())
+    print(f'Compose UID/GID 已持久化：{uid}:{gid}（.env，0600）')
+    print('执行 unset NIU_UID NIU_GID 清除当前终端覆盖值，再 docker compose up -d --build')
+
+def compose_env_text(body,uid,gid):
+    lines=body.splitlines(keepends=True);kept=[]
+    for line in lines:
+        content=line.rstrip('\r\n')
+        if re.match(r'^\s*(?:export\s+)?NIU_(?:UID|GID)\s*=',content):
+            if not re.fullmatch(r'\s*(?:export\s+)?NIU_(?:UID|GID)\s*=\s*(?:[0-9]+|"[0-9]+"|\'[0-9]+\')\s*(?:#.*)?',content):raise ValueError('.env 的 UID/GID 定义复杂，请先手动核查')
+            continue
+        match=re.match(r'^\s*(?:export\s+)?[A-Za-z_][A-Za-z0-9_]*\s*=\s*([\'"])(.*)$',content)
+        if match and not re.search(r'(?<!\\)'+re.escape(match[1])+r'\s*(?:#.*)?$',match[2]):
+            raise ValueError('.env 存在多行或复杂引号，请先手动核查')
+        kept.append(line)
+    prefix=''.join(kept)
+    if prefix and not prefix.endswith('\n'):prefix+='\n'
+    return prefix+f'NIU_UID={uid}\nNIU_GID={gid}\n'
+
 def configure():
     secure_dir(CFG.parent)
     with exclusive():
@@ -832,7 +912,7 @@ def restore(path):
             # Host-specific status/notification deduplication must not follow migration.
             conn=sqlite3.connect(stage)
             try:
-                with conn:conn.execute("DELETE FROM meta WHERE key IN ('cloud_health','cloud_last_success','auth_incident','refresh_notice')")
+                with conn:conn.execute("DELETE FROM meta WHERE key IN ('cloud_health','cloud_last_success','cloud_last_failure','auth_incident','refresh_notice')")
             finally:conn.close()
             atomic_write(DB,stage.read_bytes())
             try:atomic_write(CFG,config)
@@ -843,12 +923,13 @@ def main():
     os.umask(0o077)
     logging.basicConfig(level=logging.INFO,format='%(asctime)s %(levelname)s %(message)s')
     p=argparse.ArgumentParser();sub=p.add_subparsers(dest='command',required=True)
-    for name in ('configure','check','run','control-check','trial-resolve','auth-status','authorize','refresh-trial'):sub.add_parser(name)
+    for name in ('configure','check','run','control-check','trial-resolve','auth-status','authorize','refresh-trial','prepare-compose'):sub.add_parser(name)
     sub.add_parser('control-trial').add_argument('action',choices=tuple(TRIAL_COMMANDS))
     for name in ('backup','restore'):sub.add_parser(name).add_argument('file')
     a=p.parse_args()
     try:
         if a.command=='configure':configure()
+        elif a.command=='prepare-compose':prepare_compose()
         elif a.command=='backup':backup(a.file)
         elif a.command=='restore':restore(a.file)
         elif a.command=='check':
@@ -866,7 +947,11 @@ def main():
                 try: Bot(c,store,local_auth_cache(),auto_refresh=os.environ.get('NIU_AUTO_REFRESH')=='1').run()
                 finally:store.close()
     except KeyboardInterrupt:return 0
-    except (APIError,ValueError,FileNotFoundError,PermissionError,subprocess.CalledProcessError) as ex:
+    except PermissionError:
+        LOG.error('操作失败：PermissionError；当前 UID:GID=%s:%s，请停止容器并以实际用户执行 prepare-compose',os.getuid(),os.getgid());return 1
+    except sqlite3.Error:
+        LOG.error('操作失败：SQLiteError；请检查 data 目录及数据库权限，不自动修改数据');return 1
+    except (APIError,ValueError,FileNotFoundError,subprocess.CalledProcessError) as ex:
         # Never print arbitrary exception strings: URL, credentials or response may be embedded.
         LOG.error('操作失败：%s', (ex.kind + (f' (code={ex.status})' if type(ex.status) is int else '')) if isinstance(ex,APIError) else str(ex) if type(ex) is ValueError and not isinstance(ex,json.JSONDecodeError) else type(ex).__name__)
         return 1

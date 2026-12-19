@@ -497,4 +497,87 @@ class AutoRefreshTest(unittest.TestCase):
     def test_health_no_live_renewal(self,http):
         b=self.bot();self.assertIn('计划续期',b.health());http.assert_not_called()
 
+
+
+class NetworkRetryTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup)
+        root=Path(self.tmp.name);self.auth=niu.AuthCache(root/'auth.json','cfg');self.store=niu.Store(root/'db');self.addCleanup(self.store.close)
+        self.auth.save('t',niu.time.time()+3600,0)
+        self.bot=niu.Bot(C,self.store,self.auth)
+    @patch('niu.OPENER.open')
+    def test_transport_classification(self,op):
+        import ssl,socket,urllib.error,http.client
+        for ex,expected in [(TimeoutError('secret'),'network_timeout'),(urllib.error.URLError(socket.gaierror('secret')),'network_dns_error'),(urllib.error.URLError(ssl.SSLError('secret')),'network_tls_error'),(ConnectionResetError('secret'),'network_connection_error'),(http.client.IncompleteRead(b'secret'),'network_connection_error')]:
+            op.side_effect=ex
+            with self.assertRaises(niu.APIError) as ctx:niu.http('https://example.invalid')
+            self.assertEqual(ctx.exception.kind,expected);self.assertNotIn('secret',str(ctx.exception))
+    @patch('niu.OPENER.open')
+    def test_response_classification(self,op):
+        from unittest.mock import MagicMock
+        res=MagicMock();op.return_value=res;res.__enter__.return_value=res
+        for body,expected in [(b'<html>secret</html>','response_json_error'),(b'[]','invalid_response'),(b'\xff','response_json_error')]:
+            res.read.return_value=body
+            with self.assertRaisesRegex(niu.APIError,expected):niu.http('https://example.invalid')
+    def test_exponential_backoff_reset_and_recovery(self):
+        b=self.bot
+        for delay in (30,60,120,240,300,300):
+            b.mark_failure('network_timeout')
+            self.assertAlmostEqual(b.retry_after-niu.time.monotonic(),delay,delta=1)
+        b.mark_success()
+        self.assertEqual(b.retry_after,0);self.assertEqual(b.read_failure_streak,0)
+        self.assertIn('网络请求超时',b.health())
+        b.mark_failure('network_dns_error');self.assertAlmostEqual(b.retry_after-niu.time.monotonic(),30,delta=1)
+    @patch('niu.http')
+    def test_restart_keeps_active_read_backoff(self,http):
+        self.bot.mark_failure('network_connection_error');self.bot.mark_failure('network_connection_error')
+        new=niu.Bot(C,self.store,self.auth);self.assertEqual(new.read_failure_streak,2)
+        self.assertAlmostEqual(new.retry_after-niu.time.monotonic(),60,delta=1)
+        new.heartbeat()
+        with self.assertRaisesRegex(niu.APIError,'cloud_retry_wait'):new.snapshot()
+        http.assert_not_called()
+    def test_http_503_is_transient_tls_and_business_keep_conservative(self):
+        for kind,status,delay in [('http_error',503,30),('network_tls_error',None,300),('business_error',None,300),('cloud_read_paused',None,300)]:
+            self.bot.mark_failure(kind,status);self.assertAlmostEqual(self.bot.retry_after-niu.time.monotonic(),delay,delta=1)
+        self.assertNotIn('http_error',niu.TRANSIENT_READ_ERRORS)
+    @patch('niu.http')
+    def test_read_503_health_redacted(self,http):
+        http.side_effect=niu.APIError('http_error',503)
+        self.bot.heartbeat()
+        self.assertIn('HTTP 503',self.bot.health())
+        self.assertAlmostEqual(self.bot.retry_after-niu.time.monotonic(),30,delta=1)
+    @patch('niu.http')
+    def test_rate_limited_renewal_still_no_retry(self,http):
+        self.auth.save('old',niu.time.time()+100,0,refresh_token='r',refresh_expires_at=niu.time.time()+86400,expiry_source='token_expires_in',refresh_result='retained')
+        a=niu.Bot(C,self.store,self.auth,auto_refresh=True)
+        http.side_effect=[{'status':0,'data':{'items':[{'sn_id':'x','isMaster':True}]}},niu.APIError('network_timeout')]
+        with patch.object(a,'api'):a.heartbeat();a.heartbeat()
+        self.assertEqual(http.call_count,2);self.assertEqual(self.auth.load()['refresh_result'],'failed_or_interrupted');self.assertFalse(a.niu.refresh_available())
+
+class ComposeIdentityTest(unittest.TestCase):
+    def test_preserve_settings_and_idempotent(self):
+        prior='# custom\nNIU_AUTO_REFRESH=0\nexport NIU_UID=1000 # old\nNIU_GID="1000"\nOTHER="hello world"'
+        want='# custom\nNIU_AUTO_REFRESH=0\nOTHER="hello world"\nNIU_UID=1001\nNIU_GID=1002\n'
+        self.assertEqual(niu.compose_env_text(prior,1001,1002),want)
+        self.assertEqual(niu.compose_env_text(want,1001,1002),want)
+    def test_complex_or_multiline_rejected(self):
+        for text in ('NIU_UID=${OTHER}\n','NIU_GID=oops\n','OTHER=\'multiline\nNIU_UID=999\nend\'\n'):
+            with self.assertRaises(ValueError):niu.compose_env_text(text,1001,1002)
+    @patch('niu.http')
+    def test_prepare_compose_keeps_secrets_and_mode(self,http):
+        import os,json
+        if os.getuid()==0:self.skipTest('requires non-root test user')
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d);cfg=root/'config/config.json';data=root/'data';db=data/'niu.db'
+            with patch.multiple(niu,ROOT=root,CFG=cfg,DATA=data,DB=db):
+                niu.secure_dir(cfg.parent);niu.secure_dir(data);niu.atomic_write(cfg,json.dumps(C).encode())
+                niu.AuthCache(data/'auth-cache.json','cfg').save('secret',niu.time.time()+3600,0)
+                before=(cfg.read_bytes(),(data/'auth-cache.json').read_bytes())
+                (root/'.env').write_text('NIU_AUTO_REFRESH=0\nOTHER=keep\n')
+                niu.prepare_compose();self.assertEqual(before,(cfg.read_bytes(),(data/'auth-cache.json').read_bytes()))
+                self.assertIn(f'NIU_UID={os.getuid()}',(root/'.env').read_text());self.assertIn('NIU_AUTO_REFRESH=0',(root/'.env').read_text())
+                self.assertEqual((root/'.env').stat().st_mode & 0o777,0o600)
+                prior=(root/'.env').read_bytes();niu.prepare_compose();self.assertEqual(prior,(root/'.env').read_bytes())
+            http.assert_not_called()
+
 if __name__=="__main__":unittest.main()
