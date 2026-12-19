@@ -20,7 +20,7 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-VERSION = '0.1.0'
+VERSION = '0.1.1'
 ROOT = Path(os.environ.get('NIU_ROOT', Path(__file__).resolve().parent))
 CFG = ROOT / 'config' / 'config.json'
 DATA = ROOT / 'data'
@@ -161,24 +161,68 @@ class Niu:
         m=self.query('/v5/scooter/motor_data/index_info',{'sn':sn})
         return {'model':v.get('sku_name'), 'name':v.get('scooter_name'),'expire_time':v.get('expire_time'),'data':m,'queried_at':dt.datetime.now(dt.timezone.utc).isoformat()}
 
+def numeric(v):
+    if type(v) in (int,float) and __import__('math').isfinite(v): return v
+    if isinstance(v,str) and re.fullmatch(r'-?\d+(?:\.\d+)?',v):
+        try:
+            x=float(v)
+            if __import__('math').isfinite(x):return int(x) if x.is_integer() else x
+        except (ValueError,OverflowError):pass
+    return None
+
 def number(v):
-    return str(v) if type(v) in (int,float) else '未知'
+    n=numeric(v)
+    return str(n) if n is not None else '未知'
 
 def boolean(v,yes,no):
-    if v is True or type(v) is int and v==1:return yes
-    if v is False or type(v) is int and v==0:return no
+    if v is True or type(v) is int and v==1 or v=='1':return yes
+    if v is False or type(v) is int and v==0 or v=='0':return no
     return '未知'
 
 def text_value(v): return str(v)[:120] if type(v) in (str,int,float) else '未知'
 
-def format_status(s):
-    m=s['data']; b=m.get('batteries'); charges=[]
+CST=dt.timezone(dt.timedelta(hours=8))
+
+def parse_time(v):
+    try:
+        n=numeric(v)
+        if n is not None:
+            if n<=0:return None
+            return dt.datetime.fromtimestamp(n/1000 if n>=10**12 else n,dt.timezone.utc)
+        if isinstance(v,str):
+            value=dt.datetime.fromisoformat(v.replace('Z','+00:00'))
+            return value if value.tzinfo else None
+    except (ValueError,OverflowError,OSError):pass
+    return None
+
+def local_time(v):
+    t=parse_time(v)
+    return t.astimezone(CST).strftime('%Y-%m-%d %H:%M:%S') if t else '未知'
+
+def battery_soc(m):
+    # The NIU community adapter uses batteryCharging as percentage, not charge state.
+    # Reject disconnected/missing compartments and values outside the SOC range.
+    b=m.get('batteries'); charges=[]
     if isinstance(b,dict):
-        for value in (b, *b.values()):
-            if isinstance(value,dict):
-                charge=value.get('batteryCharge')
-                if type(charge) in (int,float) and 0<=charge<=100: charges.append(str(charge)+'%')
-    return '\n'.join(['小牛车况（只读）',text_value(s.get('model')),'车辆状态：'+boolean(m.get('isConnected'),'在线','离线'),'通电：'+boolean(m.get('isAccOn'),'是','否'),'设防：'+boolean(m.get('isFortificationOn'),'是','否'),'充电：'+boolean(m.get('isCharging'),'是','否'),'电量：'+(' / '.join(charges) or '未识别'),'预计续航：'+number(m.get('estimatedMileage'))+' km（云端值）','车速：'+number(m.get('nowSpeed'))+' km/h（云端值）','车辆上报时间（原始）：'+text_value(m.get('infoTimestamp')),'查询时间 UTC：'+s['queried_at'],'注意：查询成功不代表车况实时更新。'])
+        for key in ('compartmentA','compartmentB'):
+            value=b.get(key)
+            if not isinstance(value,dict) or boolean(value.get('isConnected'),'yes','no')!='yes':continue
+            charge=numeric(value.get('batteryCharging',value.get('batteryCharge')))
+            if charge is not None and 0<=charge<=100:charges.append(f'{key[-1]}仓 {charge}%')
+    return ' / '.join(charges) or '未获得有效联网电池电量'
+
+def pressure_raw(v):
+    n=numeric(v)
+    return str(n)+'（云端原始值，单位待核实）' if n is not None and n>0 else '暂无有效数据'
+
+def format_status(s):
+    m=s['data']; queried=parse_time(s.get('queried_at')); uploaded=parse_time(m.get('infoTimestamp'))
+    age='未知'
+    if queried and uploaded and queried>=uploaded:
+        delta=int((queried-uploaded).total_seconds());age=f'{delta} 秒前' if delta<60 else f'{delta//60} 分 {delta%60} 秒前'
+    ctrl=numeric(m.get('centreCtrlBattery'))
+    ctrl_text=f'{ctrl}%' if ctrl is not None and 0<=ctrl<=100 else '未知'
+    return '\n'.join(['小牛车况（只读）',text_value(s.get('model')),'车辆状态：'+boolean(m.get('isConnected'),'在线','离线'),'通电：'+boolean(m.get('isAccOn'),'是','否'),'车锁：'+boolean(m.get('lockStatus'),'已锁定','未锁定'),'设防字段：'+boolean(m.get('isFortificationOn'),'1（待实车核对）','0（待实车核对）'),'充电：'+boolean(m.get('isCharging'),'是','否'),'动力电池：'+battery_soc(m),'中控电池：'+ctrl_text,'预计续航：'+number(m.get('estimatedMileage'))+' km（云端值）','车速：'+number(m.get('nowSpeed'))+' km/h（云端值）','前轮胎压：'+pressure_raw(m.get('front_wheel_pressure')),'后轮胎压：'+pressure_raw(m.get('back_wheel_pressure')),'车辆上报（北京时间）：'+local_time(m.get('infoTimestamp')),'上报距查询：'+age,'查询时间（北京时间）：'+local_time(s.get('queried_at')),'注意：查询成功不代表车况实时更新。'])
 
 def allowed(msg, owners):
     sender=msg.get('from',{}); chat=msg.get('chat',{})

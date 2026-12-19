@@ -29,6 +29,18 @@ class Test(unittest.TestCase):
             p=Path(d)/'db';s=niu.Store(p);s.set('offset',123);s.close();s=niu.Store(p);self.assertEqual(s.get('offset'),123);s.close()
     def test_missing_fields(self):
         out=niu.format_status({'data':{},'queried_at':'now'});self.assertIn('未知',out);self.assertNotIn('已设防',out)
+    def test_fx_fields(self):
+        s={'data':{'lockStatus':1,'isFortificationOn':'0','isConnected':True,'isAccOn':0,'isCharging':0,'infoTimestamp':1797671887624,'centreCtrlBattery':100,'front_wheel_pressure':0,'back_wheel_pressure':0,'batteries':{'compartmentA':{'isConnected':True,'batteryCharging':73}}},'queried_at':'2026-12-19T09:19:36.995059+00:00'}
+        out=niu.format_status(s)
+        for expected in ('已锁定','0（待实车核对）','A仓 73%','中控电池：100%','前轮胎压：暂无有效数据','1 分 29 秒前','2026-12-19 17:19:36'):
+            self.assertIn(expected,out)
+    def test_battery_disconnected(self):
+        self.assertIn('未获得',niu.battery_soc({'batteries':{'compartmentA':{'isConnected':False,'batteryCharging':0}}}))
+        self.assertIn('未获得',niu.battery_soc({'batteries':{'compartmentA':{'isConnected':True,'batteryCharging':101}}}))
+        self.assertEqual(niu.battery_soc({'batteries':{'compartmentA':{'isConnected':'1','batteryCharging':'0'}}}),'A仓 0%')
+    def test_timestamp_and_tire_invalid(self):
+        self.assertEqual(niu.local_time(0),'未知');self.assertEqual(niu.local_time('garbage'),'未知')
+        self.assertEqual(niu.pressure_raw(-1),'暂无有效数据');self.assertIn('单位待核实',niu.pressure_raw(250))
     @patch('niu.http')
     def test_no_unauthorized_requests(self,http):
         b=niu.Bot(C,type('S',(),{'get':lambda *_:None})());b.handle({'message':{'chat':{'id':99,'type':'private'},'from':{'id':99},'text':'/status'}});http.assert_not_called()
