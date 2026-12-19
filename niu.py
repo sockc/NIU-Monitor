@@ -27,7 +27,7 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-VERSION = '0.3.0-rc11e'
+VERSION = '0.3.0-rc11f'
 ROOT = Path(os.environ.get('NIU_ROOT', Path(__file__).resolve().parent))
 CFG = ROOT / 'config' / 'config.json'
 DATA = ROOT / 'data'
@@ -702,7 +702,7 @@ class Bot:
             record=telegram_control_once(self.niu,arm,self.store)
             self.cache=None;self.last_query=0
             desc={'cloud_observed':'云端已观测到目标 ACC 状态，仍需现场核对。','ack_unverified':'云端已应答，实际动作仍需现场确认。','uncertain':'结果不明确，不得重发。'}[record['result']]
-            self.control_reply(owner,CONTROL_LABELS[arm['action']]+'：'+desc+'\n请求耗时 '+str(record['http_elapsed_seconds'])+' 秒。'+('\n请恢复安全状态后，在 VPS 使用 trial-resolve 清除未决记录。' if record['result']!='cloud_observed' else ''))
+            self.control_reply(owner,CONTROL_LABELS[arm['action']]+'：'+desc+'\n请求耗时 '+str(record['http_elapsed_seconds'])+' 秒。'+trial_readback_report(record)+('\n请恢复安全状态后，在 VPS 使用 trial-resolve 清除未决记录。' if record['result']!='cloud_observed' else ''))
         except APIError as ex:
             if ex.kind=='control_telegram_delivery_failed':
                 if phase=='select':rearm_control(self.store,arm)
@@ -815,6 +815,46 @@ def watch_telemetry(api, samples=5):
     print(f'观察结束：有效样本 {valid_count}/{samples}；上报时间推进 {advance_count} 次；30秒内样本 {fresh_count} 次。',flush=True)
     print('时间推进仅表示云端收到较新的上报，不能证明查询本身触发了唤醒。未发送控制指令。',flush=True)
 
+def observe_trial_acc(api,sn,v,before,record,store):
+    """Same bounded read-only observation for both control entry points."""
+    target='yes' if record['action']=='acc-on' else 'no'
+    record['readback']=[]
+    for i in range(3):
+        time.sleep(5)
+        started=time.monotonic()
+        try:post=api.snapshot_for(sn,v)
+        except APIError as ex:
+            sample={'sample':i+1,'error':ex.kind,'http_status':ex.status,'elapsed_seconds':round(time.monotonic()-started,3)}
+            record['readback'].append(sample);store.set('last_trial',record)
+            LOG.info('控车回读 %s 第%d次：%s (%s)',record['action'],i+1,ex.kind,ex.status or '-')
+            break
+        m=post['data'];stamp=parse_time(m.get('infoTimestamp'));now=dt.datetime.now(dt.timezone.utc)
+        age=(now-stamp).total_seconds() if stamp else None
+        movement='invalid' if not stamp or not before else 'newer' if stamp>before else 'same' if stamp==before else 'older'
+        acc=boolean(m.get('isAccOn'),'yes','no')
+        online=boolean(m.get('isConnected'),'yes','no')
+        speed=numeric(m.get('nowSpeed'))
+        sample={'sample':i+1,'timestamp_relation':movement,'age_seconds':round(age,1) if age is not None else None,'acc':acc,'online':online,'stationary':speed==0 if speed is not None else None,'elapsed_seconds':round(time.monotonic()-started,3)}
+        record['readback'].append(sample)
+        if movement=='newer' and age is not None and 0<=age<=TRIAL_MAX_AGE and online=='yes' and speed==0 and acc==target:
+            record['result']='cloud_observed'
+        store.set('last_trial',record)
+        LOG.info('控车回读 %s 第%d次：ACC=%s 时间=%s 年龄=%s 在线=%s 静止=%s',record['action'],i+1,acc,movement,sample['age_seconds'],online,sample['stationary'])
+        if record['result']=='cloud_observed':break
+
+def trial_readback_report(record):
+    rows=record.get('readback')
+    if not isinstance(rows,list) or not rows:return ''
+    result=[]
+    for row in rows:
+        if 'error' in row:
+            result.append(f'第{row["sample"]}次：读取失败（{read_error_label(row["error"],row.get("http_status"))}）')
+        else:
+            acc={'yes':'已通电','no':'未通电'}.get(row.get('acc'),'未知')
+            stamp={'newer':'新上报','same':'时间未变','older':'时间倒退','invalid':'无效时间'}.get(row.get('timestamp_relation'),'未知')
+            result.append(f'第{row["sample"]}次：{acc} · {stamp} · 年龄 {row["age_seconds"] if row["age_seconds"] is not None else "未知"} 秒')
+    return '\n回读记录：\n'+'\n'.join(result)
+
 def local_trial(api,action,confirmed_sn,store):
     # Fresh owner and telemetry recheck; identity must still match pre-confirmation.
     if action not in TRIAL_COMMANDS:raise APIError('control_not_allowed')
@@ -827,27 +867,17 @@ def local_trial(api,action,confirmed_sn,store):
     if control_reasons(snap,action):raise APIError('control_precondition_failed')
     if not api.token or time.monotonic()>=api.expires:raise APIError('control_auth_not_ready')
     before=parse_time(snap['data'].get('infoTimestamp'))
-    record={'action':action,'time':dt.datetime.now(dt.timezone.utc).isoformat(),'result':'pending'}
+    record={'action':action,'mode':'local_onsite','time':utc_now(),'result':'pending','data_age_seconds':round(telemetry_age(snap),1)}
     store.set('last_trial',record)
+    start=time.monotonic()
     try:
         resp=http('https://app-api.niu.com/v5/cmd/creat','POST',{'sn':sn,'type':TRIAL_COMMANDS[action]},headers={'token':api.token,'User-Agent':UA})
-    except APIError:
-        record['result']='uncertain';store.set('last_trial',record);return record['result']
-    if type(resp.get('status')) is not int or resp['status']!=0:
-        record['result']='uncertain';store.set('last_trial',record);return record['result']
-    record['result']='ack_unverified';store.set('last_trial',record)
-    # Only ACC target can be compared from known schema. Seat always requires physical confirmation.
-    # Never resend the control command, even when read-back is delayed or authentication expires.
-    if action!='seat':
-        target='yes' if action=='acc-on' else 'no'
-        for _ in range(3):
-            time.sleep(5)
-            try:post=api.snapshot_for(sn,v)
-            except APIError:break
-            m=post['data'];stamp=parse_time(m.get('infoTimestamp'))
-            now=dt.datetime.now(dt.timezone.utc)
-            if stamp and before and stamp>before and 0<=(now-stamp).total_seconds()<=TRIAL_MAX_AGE and boolean(m.get('isConnected'),'yes','no')=='yes' and numeric(m.get('nowSpeed'))==0 and boolean(m.get('isAccOn'),'yes','no')==target:
-                record['result']='cloud_observed';store.set('last_trial',record);break
+        record['command_status']=resp['status'] if type(resp.get('status')) is int else None
+        record['result']='ack_unverified' if record['command_status']==0 else 'uncertain'
+    except APIError as ex:
+        record['result']='uncertain';record['command_error']=ex.kind;record['command_http_status']=ex.status
+    record['http_elapsed_seconds']=round(time.monotonic()-start,3);store.set('last_trial',record)
+    if action!='seat' and record['result']=='ack_unverified':observe_trial_acc(api,sn,v,before,record,store)
     return record['result']
 
 def trial_cli(action):
@@ -859,9 +889,11 @@ def trial_cli(action):
         print('动作：',action,'；仅发送一次，不重试。座桶动作的实际含义尚未确认。')
         confirm_keyword('TRIAL')
         store=Store()
-        try:result=local_trial(api,action,sn,store)
+        try:
+            result=local_trial(api,action,sn,store);record=store.get('last_trial')
         finally:store.close()
         print('试验结果：',result,'；必须现场检查车辆。HTTP成功不等于动作成功。')
+        print(trial_readback_report(record) or '无 ACC 回读记录。')
         if result!='cloud_observed':print('不要重复发送。现场核对并恢复车辆安全状态后，才可使用 trial-resolve 清除未决记录。')
 
 # Separate one-shot on-site seat-latch experiment; NOT a relaxation of control-trial.
@@ -1051,22 +1083,15 @@ def telegram_control_once(api,arm,store):
         raise APIError('control_execution_timeout' if start>=deadline else 'control_precondition_failed')
     try:
         resp=http('https://app-api.niu.com/v5/cmd/creat','POST',{'sn':sn,'type':TRIAL_COMMANDS[action]},headers={'token':api.token,'User-Agent':UA},timeout=15)
-        record['result']='ack_unverified' if type(resp.get('status')) is int and resp['status']==0 else 'uncertain'
+        record['command_status']=resp['status'] if type(resp.get('status')) is int else None
+        record['result']='ack_unverified' if record['command_status']==0 else 'uncertain'
         if resp.get('status') in (20021,'20021'):api.read_after=time.monotonic()+1800;api.persist_auth()
     except APIError as ex:
-        record['result']='uncertain'
+        record['result']='uncertain';record['command_error']=ex.kind;record['command_http_status']=ex.status
         if ex.status==429:api.read_after=time.monotonic()+1800;api.persist_auth()
         elif ex.status in (401,403):api.invalidate()
     record['http_elapsed_seconds']=round(time.monotonic()-start,3);store.set('last_trial',record)
-    if action!='seat' and record['result']=='ack_unverified':
-        target='yes' if action=='acc-on' else 'no'
-        for _ in range(3):
-            time.sleep(5)
-            try:post=api.snapshot_for(sn,v)
-            except APIError:break
-            m=post['data'];stamp=parse_time(m.get('infoTimestamp'));now=dt.datetime.now(dt.timezone.utc)
-            if stamp and before and stamp>before and 0<=(now-stamp).total_seconds()<=TRIAL_MAX_AGE and boolean(m.get('isConnected'),'yes','no')=='yes' and numeric(m.get('nowSpeed'))==0 and boolean(m.get('isAccOn'),'yes','no')==target:
-                record['result']='cloud_observed';store.set('last_trial',record);break
+    if action!='seat' and record['result']=='ack_unverified':observe_trial_acc(api,sn,v,before,record,store)
     return record
 
 def trial_resolve():

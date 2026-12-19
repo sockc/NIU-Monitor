@@ -916,6 +916,37 @@ class TelegramControlTest(unittest.TestCase):
             self.bot.handle(self.cb('confirm',arm['nonce']))
         http.assert_not_called();self.assertIsNone(self.store.get('last_trial'))
 
+    @patch('niu.time.sleep')
+    @patch('niu.http')
+    def test_shutdown_fresh_opposite_acc_diagnostic_one_send(self,http,sleep):
+        arm=self.arm('acc-off',phase='confirm',confirmed_until=niu.time.time()+50)
+        http.side_effect=[self.owner,{'status':0,'data':self.snap(5,1)['data']},{'status':0,'data':{'secret':'never record raw response'}}]+[{'status':0,'data':self.snap(1,1)['data']}]*3
+        with patch.object(self.bot,'api') as api:self.bot.handle(self.cb('confirm',arm['nonce']))
+        r=self.store.get('last_trial');self.assertEqual(r['result'],'ack_unverified');self.assertEqual(r['command_status'],0)
+        self.assertEqual(len(r['readback']),3)
+        self.assertTrue(all(x['acc']=='yes' and x['timestamp_relation']=='newer' for x in r['readback']))
+        self.assertIn('第3次：已通电',api.call_args.args[1]['text'])
+        self.assertNotIn('secret',str(r));self.assertEqual(http.call_count,6)
+        self.assertEqual(sum('/cmd/creat' in x.args[0] for x in http.call_args_list),1)
+    @patch('niu.time.sleep')
+    @patch('niu.http')
+    def test_shutdown_readback_error_recorded_no_retry(self,http,sleep):
+        arm=self.arm('acc-off',phase='confirm',confirmed_until=niu.time.time()+50)
+        http.side_effect=[self.owner,{'status':0,'data':self.snap(5,1)['data']},{'status':0},niu.APIError('network_timeout')]
+        with patch.object(self.bot,'api') as api:self.bot.handle(self.cb('confirm',arm['nonce']))
+        r=self.store.get('last_trial');self.assertEqual(r['result'],'ack_unverified');self.assertEqual(r['readback'][0]['error'],'network_timeout')
+        self.assertIn('读取失败',api.call_args.args[1]['text']);self.assertEqual(http.call_count,4)
+        sleep.assert_called_once_with(5)
+    @patch('niu.time.sleep')
+    @patch('niu.http')
+    def test_shutdown_target_with_same_timestamp_not_success(self,http,sleep):
+        arm=self.arm('acc-off',phase='confirm',confirmed_until=niu.time.time()+50)
+        pre=self.snap(5,1)['data'];post=dict(pre,isAccOn=0)
+        http.side_effect=[self.owner,{'status':0,'data':pre},{'status':0}]+[{'status':0,'data':post}]*3
+        with patch.object(self.bot,'api'):self.bot.handle(self.cb('confirm',arm['nonce']))
+        r=self.store.get('last_trial');self.assertEqual(r['result'],'ack_unverified')
+        self.assertTrue(all(x['acc']=='no' and x['timestamp_relation']=='same' for x in r['readback']))
+        self.assertEqual(sum('/cmd/creat' in x.args[0] for x in http.call_args_list),1)
     @patch('niu.http')
     def test_local_arm_creates_only_selected_action_no_write(self,http):
         import io,contextlib
