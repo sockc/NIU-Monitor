@@ -27,7 +27,7 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-VERSION = '0.3.0-rc12'
+VERSION = '0.3.0-rc13'
 ROOT = Path(os.environ.get('NIU_ROOT', Path(__file__).resolve().parent))
 CFG = ROOT / 'config' / 'config.json'
 DATA = ROOT / 'data'
@@ -406,7 +406,7 @@ MENU={'inline_keyboard':[
     [{'text':'📋 完整车况','callback_data':'details'},{'text':'🏠 返回主页','callback_data':'home'}],
     [{'text':'⚙️ 服务状态','callback_data':'health'},{'text':'🔑 控车试验','callback_data':'control'}],
 ]}
-COMMANDS={'/start':'home','/status':'status','/location':'location','/battery':'battery','/service':'service','/details':'details','/health':'health','/control':'control'}
+COMMANDS={'/start':'home','/status':'status','/location':'location','/battery':'battery','/service':'service','/details':'details','/health':'health','/control':'control','/trial':'trial'}
 ACTIONS=frozenset(COMMANDS.values())
 
 def format_panel(s):
@@ -619,19 +619,40 @@ class Bot:
             '云端检查：低频只读；自动密码登录关闭',
             '车辆控制：'+('现场菜单已启用（关机试验）' if any(menu_control_policy(self.store,self.niu,o) for o in self.c['owner_ids']) else '现场单次授权试验'),'本次启动：'+local_time(self.started)+'（北京时间）',
             '本页不主动请求小牛云端。'])
+    def control_rows(self):
+        if unresolved_trial(self.store):return []
+        start=[{'text':'开机','callback_data':'ctl:begin:acc-on'},{'text':'打开座桶','callback_data':'ctl:begin:seat'}]
+        stop=[{'text':'关机试验','callback_data':'ctl:begin:acc-off'}]
+        # Presentation only. Unknown/old data must not be interpreted as a permission.
+        snap=self.cache
+        if isinstance(snap,dict) and isinstance(snap.get('data'),dict):
+            age=telemetry_age(snap)
+            if age is not None and 0<=age<=TRIAL_MAX_AGE and boolean(snap['data'].get('isConnected'),'yes','no')=='yes':
+                power=boolean(snap['data'].get('isAccOn'),'yes','no')
+                if power=='yes':return [stop]
+                if power=='no':return [start]
+        return [start,stop]
     def menu_for(self,owner):
         if not menu_control_policy(self.store,self.niu,owner):return MENU
-        return {'inline_keyboard':MENU['inline_keyboard'][:-1]+[[{'text':'⚙️ 服务状态','callback_data':'health'},{'text':'🔑 控车','callback_data':'control'}],[{'text':'开机','callback_data':'ctl:begin:acc-on'},{'text':'打开座桶','callback_data':'ctl:begin:seat'}],[{'text':'关机试验','callback_data':'ctl:begin:acc-off'}]]}
+        return {'inline_keyboard':MENU['inline_keyboard'][:-1]+[[{'text':'⚙️ 服务状态','callback_data':'health'},{'text':'🔑 控车','callback_data':'control'}]]+self.control_rows()+[[{'text':'最近控车诊断','callback_data':'trial'}]]}
     def reply_panel(self,chat_id,out,msg=None):
         params={'chat_id':chat_id,'text':out,'reply_markup':self.menu_for(chat_id)}
-        if msg is not None and type(msg.get('message_id')) is int:
-            if msg.get('text')==out and msg.get('reply_markup')==params['reply_markup']:return
-            self.api('editMessageText',dict(params,message_id=msg['message_id']))
-        else:self.api('sendMessage',params)
+        try:
+            if msg is not None and type(msg.get('message_id')) is int:
+                if msg.get('text')==out and msg.get('reply_markup')==params['reply_markup']:return
+                try:self.api('editMessageText',dict(params,message_id=msg['message_id']));return
+                except APIError as ex:
+                    if ex.status!=400:raise
+                    LOG.info('旧车况消息无法编辑，改为发送新面板')
+            self.api('sendMessage',params)
+        except APIError as ex:
+            LOG.warning('只读面板发送失败：%s (%s)',ex.kind,ex.status or '-')
+            raise APIError('telegram_panel_delivery_failed',ex.status) from None
     def action(self,action,chat_id,msg=None):
         if action not in ACTIONS:return
         if action=='health':self.reply_panel(chat_id,self.health(),msg);return
         if action=='control':self.control_panel(chat_id);return
+        if action=='trial':self.reply_panel(chat_id,trial_details(self.store.get('last_trial')),msg);return
         loc=None
         try:
             snap=self.snapshot()
@@ -665,7 +686,7 @@ class Bot:
             return
         if policy:
             self.store.set('telegram_arm',None)
-            self.control_reply(owner,'现场控车：请选择动作。关机仍为试验功能。',self.menu_for(owner)['inline_keyboard'][-2:])
+            self.control_reply(owner,'现场控车：请选择动作。关机仍为试验功能。',self.control_rows()+[[{'text':'最近控车诊断','callback_data':'trial'}]])
             return
         arm=active_arm(self.store,self.niu,owner,allow_expired_confirmation=True)
         if arm and arm['phase']=='confirm':
@@ -734,10 +755,13 @@ class Bot:
                 self.store.set('telegram_arm',dict(arm,confirmed_until=expires))
                 return
             # This callback is the final explicit on-site confirmation. No future queued control.
-            record=telegram_control_once(self.niu,arm,self.store)
-            self.cache=None;self.last_query=0
+            observed=[]
+            record=telegram_control_once(self.niu,arm,self.store,on_observed=observed.append)
+            self.cache=observed[0] if observed else None
+            self.last_query=time.monotonic() if observed else 0
             desc={'cloud_observed':'云端已观测到目标 ACC 状态，仍需现场核对。','ack_unverified':'云端已应答，实际动作仍需现场确认。','uncertain':'结果不明确，不得重发。'}[record['result']]
-            self.control_reply(owner,CONTROL_LABELS[arm['action']]+'：'+desc+'\n请求耗时 '+str(record['http_elapsed_seconds'])+' 秒。'+trial_command_report(record)+trial_readback_report(record)+(('\n现场核对并恢复安全状态后，打开控车菜单解除未决记录。' if arm.get('source')=='menu' else '\n请恢复安全状态后，在 VPS 使用 trial-resolve 清除未决记录。') if record['result']!='cloud_observed' else ''))
+            details=('\n'+format_panel(observed[0]) if observed else '') if arm.get('source')=='menu' else trial_command_report(record)+trial_readback_report(record)
+            self.control_reply(owner,CONTROL_LABELS[arm['action']]+'：'+desc+'\n请求耗时 '+str(record['http_elapsed_seconds'])+' 秒。'+details+(('\n现场核对并恢复安全状态后，打开控车菜单解除未决记录。' if arm.get('source')=='menu' else '\n请恢复安全状态后，在 VPS 使用 trial-resolve 清除未决记录。') if record['result']!='cloud_observed' else ''))
         except APIError as ex:
             if ex.kind=='control_telegram_delivery_failed':
                 if phase=='select':rearm_control(self.store,arm)
@@ -786,6 +810,8 @@ class Bot:
                     except APIError as ex:
                         if ex.kind=='control_telegram_delivery_failed':
                             LOG.warning('控车消息送达不明，跳过本次 Telegram 更新，不重放；实际结果以未决记录和现场核对为准')
+                        elif ex.kind=='telegram_panel_delivery_failed':
+                            LOG.warning('只读面板未送达，跳过本次更新；可重新发送查询或 /trial')
                         elif ex.status in (400,403):
                             LOG.warning('Telegram 单条消息拒绝（%s），跳过该请求',ex.status)
                         else:raise
@@ -917,7 +943,7 @@ def observe_trial_acc(api,sn,v,before,record,store):
             record['result']='cloud_observed'
         store.set('last_trial',record)
         LOG.info('控车回读 %s 第%d次：ACC=%s 时间=%s 年龄=%s 在线=%s 静止=%s',record['action'],i+1,acc,movement,sample['age_seconds'],online,sample['stationary'])
-        if record['result']=='cloud_observed':break
+        if record['result']=='cloud_observed':return post
 
 def trial_readback_report(record):
     rows=record.get('readback')
@@ -931,6 +957,13 @@ def trial_readback_report(record):
             stamp={'newer':'新上报','same':'时间未变','older':'时间倒退','invalid':'无效时间'}.get(row.get('timestamp_relation'),'未知')
             result.append(f'第{row["sample"]}次：{acc} · {stamp} · 年龄 {row["age_seconds"] if row["age_seconds"] is not None else "未知"} 秒')
     return '\n回读记录：\n'+'\n'.join(result)
+
+def trial_details(record):
+    if not isinstance(record,dict):return '暂无控车试验记录。'
+    label=CONTROL_LABELS.get(record.get('action'),'未知动作')
+    state={'pending':'结果待核对','ack_unverified':'云端应答，动作未验证','uncertain':'结果不明确','cloud_observed':'云端观测到目标 ACC','manually_resolved':'本人已现场解除未决记录','cancelled_before_send':'发送前取消'}.get(record.get('result'),'未知')
+    elapsed=record.get('http_elapsed_seconds')
+    return '最近控车诊断\n动作：'+label+'\n结果：'+state+'\n试验时间：'+local_time(record.get('time'))+'（北京时间）'+(f'\n请求耗时：{elapsed} 秒' if type(elapsed) in (int,float) else '')+trial_command_report(record)+trial_readback_report(record)+'\n以现场核对为准；本页不发送控制指令。'
 
 def local_trial(api,action,confirmed_sn,store):
     # Fresh owner and telemetry recheck; identity must still match pre-confirmation.
@@ -1170,7 +1203,7 @@ def telegram_preflight(api,arm):
         time.sleep(15)
     raise APIError('control_wait_timeout')
 
-def telegram_control_once(api,arm,store):
+def telegram_control_once(api,arm,store,on_observed=None):
     action=arm.get('action')
     if action not in CONTROL_LABELS:raise APIError('control_not_allowed')
     if unresolved_trial(store):raise APIError('previous_trial_unresolved')
@@ -1206,7 +1239,9 @@ def telegram_control_once(api,arm,store):
         if ex.status==429:api.read_after=time.monotonic()+1800;api.persist_auth()
         elif ex.status in (401,403):api.invalidate()
     record['http_elapsed_seconds']=round(time.monotonic()-start,3);store.set('last_trial',record)
-    if action!='seat' and record['result']=='ack_unverified':observe_trial_acc(api,sn,v,before,record,store)
+    if action!='seat' and record['result']=='ack_unverified':
+        observed=observe_trial_acc(api,sn,v,before,record,store)
+        if observed is not None and on_observed is not None:on_observed(observed)
     return record
 
 def trial_resolve():

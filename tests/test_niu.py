@@ -1081,6 +1081,63 @@ class TelegramControlTest(unittest.TestCase):
                     self.assertEqual(p['owner'],42);self.assertEqual(p['vehicle'],niu.vehicle_digest('vehicle0'))
                     niu.control_disable_cli();store=niu.Store();self.assertIsNone(store.get('telegram_control_policy'));store.close()
         self.assertEqual(http.call_count,1)
+    def test_dynamic_menu_fresh_old_and_unresolved(self):
+        self.enable_menu()
+        def names():return {b['callback_data'] for row in self.bot.menu_for(42)['inline_keyboard'] for b in row}
+        self.bot.cache=self.snap(1,0);self.assertIn('ctl:begin:acc-on',names());self.assertNotIn('ctl:begin:acc-off',names())
+        self.bot.cache=self.snap(1,1);self.assertIn('ctl:begin:acc-off',names());self.assertNotIn('ctl:begin:seat',names())
+        self.bot.cache=self.snap(120,1);self.assertIn('ctl:begin:acc-on',names());self.assertIn('ctl:begin:acc-off',names())
+        self.store.set('last_trial',{'result':'uncertain'});self.assertFalse(any(x.startswith('ctl:begin:') for x in names()))
+        self.assertIn('trial',names());self.assertIn('control',names())
+    @patch('niu.time.sleep')
+    @patch('niu.http')
+    def test_menu_success_reuses_observed_snapshot_no_extra_query(self,http,sleep):
+        self.enable_menu()
+        http.side_effect=[self.owner,{'status':0,'data':self.snap(140)['data']},self.owner,{'status':0,'data':self.snap(145)['data']},{'status':0,'data':{'cmdStatus':'success'}},{'status':0,'data':self.snap(1,1)['data']}]
+        with patch.object(self.bot,'api') as api:
+            self.bot.handle(self.cb('begin','acc-on'));a=self.store.get('telegram_arm')
+            self.bot.handle(self.cb('confirm',a['nonce']))
+            msg=api.call_args.args[1]
+            self.assertIn('已通电',msg['text']);self.assertIn('NIU Monitor',msg['text']);self.assertNotIn('cmdStatus',msg['text'])
+            self.assertIn('ctl:begin:acc-off',str(msg['reply_markup']));self.assertNotIn('ctl:begin:acc-on',str(msg['reply_markup']))
+            self.bot.action('trial',42)
+            self.assertIn('data.cmdStatus',api.call_args.args[1]['text'])
+            self.assertIn('第1次：已通电',api.call_args.args[1]['text'])
+        self.assertEqual(http.call_count,6)
+        self.assertEqual(self.store.get('last_trial')['result'],'cloud_observed')
+        self.assertEqual(self.bot.cache['data']['isAccOn'],1)
+        self.assertNotIn('data',self.store.get('last_trial'))
+    @patch('niu.time.sleep')
+    @patch('niu.http')
+    def test_menu_failed_shutdown_compact_diagnostic_recoverable(self,http,sleep):
+        self.enable_menu()
+        http.side_effect=[self.owner,{'status':0,'data':self.snap(5,1)['data']},self.owner,{'status':0,'data':self.snap(5,1)['data']},{'status':0}]+[{'status':0,'data':self.snap(1,1)['data']}]*3
+        with patch.object(self.bot,'api') as api:
+            self.bot.handle(self.cb('begin','acc-off'));a=self.store.get('telegram_arm')
+            self.bot.handle(self.cb('confirm',a['nonce']))
+            msg=api.call_args.args[1]
+            self.assertIn('现场确认',msg['text']);self.assertNotIn('第3次',msg['text'])
+            self.assertNotIn('ctl:begin:',str(msg['reply_markup']))
+            self.bot.action('trial',42);self.assertIn('第3次：已通电',api.call_args.args[1]['text'])
+        self.assertEqual(self.store.get('last_trial')['result'],'ack_unverified')
+        self.assertEqual(sum('/cmd/creat' in x.args[0] for x in http.call_args_list),1)
+    @patch('niu.http')
+    def test_trial_diagnostic_no_cloud_and_no_credential_fields(self,http):
+        self.store.set('last_trial',{'action':'seat','result':'ack_unverified','time':'2026-12-19T13:00:00+00:00','private':'SECRET','control_owner':42,'vehicle_binding':'PRIVATE_HASH'})
+        with patch.object(self.bot,'api') as api:
+            self.bot.handle({'message':{'chat':{'id':42,'type':'private'},'from':{'id':42},'text':'/trial'}})
+            self.assertIn('打开座桶',api.call_args.args[1]['text'])
+            self.assertNotIn('SECRET',api.call_args.args[1]['text']);self.assertNotIn('PRIVATE_HASH',api.call_args.args[1]['text'])
+        http.assert_not_called()
+    @patch('niu.http')
+    def test_panel_edit_rejected_fallback_and_transient_no_replay(self,http):
+        with patch.object(self.bot,'api',side_effect=[niu.APIError('http_error',400),None]) as api:
+            self.bot.reply_panel(42,'新面板',{'message_id':9})
+            self.assertEqual([x.args[0] for x in api.call_args_list],['editMessageText','sendMessage'])
+        with patch.object(self.bot,'api',side_effect=niu.APIError('network_timeout')) as api:
+            with self.assertRaisesRegex(niu.APIError,'telegram_panel_delivery_failed'):self.bot.reply_panel(42,'新面板',{'message_id':9})
+            self.assertEqual(api.call_count,1)
+        http.assert_not_called()
     @patch('niu.http')
     def test_local_arm_creates_only_selected_action_no_write(self,http):
         import io,contextlib
