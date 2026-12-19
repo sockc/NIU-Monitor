@@ -45,6 +45,14 @@ class Test(unittest.TestCase):
     def test_no_unauthorized_requests(self,http):
         b=niu.Bot(C,type('S',(),{'get':lambda *_:None})());b.handle({'message':{'chat':{'id':99,'type':'private'},'from':{'id':99},'text':'/status'}});http.assert_not_called()
 
+class ConfirmationTest(unittest.TestCase):
+    @patch('builtins.input',return_value=' authorize ')
+    def test_ascii_confirmation(self,inp):niu.confirm_keyword('AUTHORIZE')
+    def test_rejects_wrong_confirmation(self):
+        for value in ('','AUTHORIZE:','AUTHORIZE\u200b','ＡＵＴＨＯＲＩＺＥ','TRIAL','no'):
+            with patch('builtins.input',return_value=value):
+                with self.assertRaisesRegex(niu.APIError,'trial_cancelled'):niu.confirm_keyword('AUTHORIZE')
+
 class AuthCacheTest(unittest.TestCase):
     @patch('niu.http')
     def test_reuse_across_process_objects(self,http):

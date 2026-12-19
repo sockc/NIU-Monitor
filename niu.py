@@ -1,4 +1,4 @@
-"""NIU Monitor 0.3.0-rc3: owner-only, read-only cloud client and Telegram bot."""
+"""NIU Monitor 0.3.0-rc4: owner-only, read-only cloud client and Telegram bot."""
 import argparse
 import contextlib
 import datetime as dt
@@ -22,7 +22,7 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-VERSION = '0.3.0-rc3'
+VERSION = '0.3.0-rc4'
 ROOT = Path(os.environ.get('NIU_ROOT', Path(__file__).resolve().parent))
 CFG = ROOT / 'config' / 'config.json'
 DATA = ROOT / 'data'
@@ -418,7 +418,9 @@ class Bot:
 # API 0/HTTP 200 is acknowledgment, not proof of physical actuation.
 TRIAL_COMMANDS={'acc-on':'acc_on','acc-off':'acc_off','seat':'cushion_lock_on'}
 TRIAL_MAX_AGE=30
-TRIAL_PHRASE='我在车旁，车辆静止，确认单次试验'
+def confirm_keyword(keyword):
+    answer=input(f'请手动输入英文确认口令 {keyword} 后按回车（其他输入取消）：\n> ').strip()
+    if not answer.isascii() or answer.upper()!=keyword:raise APIError('trial_cancelled')
 
 def control_reasons(s,action=None,now=None):
     m=s['data']; stamp=parse_time(m.get('infoTimestamp')); now=now or dt.datetime.now(dt.timezone.utc)
@@ -483,7 +485,7 @@ def trial_cli(action):
         if control_reasons(snap,action):raise APIError('control_precondition_failed')
         print('仅限本人在车辆旁、停车稳固、无人骑乘、未充电、周围安全时执行。请准备官方 App/钥匙或物理关机。')
         print('动作：',action,'；仅发送一次，不重试。座桶动作的实际含义尚未确认。')
-        if input('请输入完整确认语句（不含提示符号）\n'+TRIAL_PHRASE+'\n> ').strip().rstrip('：:')!=TRIAL_PHRASE:raise APIError('trial_cancelled')
+        confirm_keyword('TRIAL')
         store=Store()
         try:result=local_trial(api,action,sn,store)
         finally:store.close()
@@ -499,7 +501,7 @@ def trial_resolve():
             if not isinstance(record,dict) or record.get('result') not in ('pending','uncertain','ack_unverified'):
                 print('无未决试验');return
             print('未决动作：',record.get('action'),'；请先现场确认并恢复车辆安全状态。')
-            if input('输入“我已现场核对并恢复安全状态”确认：').strip()!='我已现场核对并恢复安全状态':raise APIError('trial_cancelled')
+            confirm_keyword('RESOLVE')
             record['result']='manually_resolved';store.set('last_trial',record)
         finally:store.close()
 
@@ -521,7 +523,7 @@ def authorize():
             print('已有有效期内缓存 Token，不重复登录。可使用 check 核对。');return
         if api.next_login>now:raise APIError('login_cooldown')
         print('仅当官方小牛 App 已能正常登录并且账号风控已解除时继续。此操作可能影响官方 App 会话。')
-        if input('请输入“官方App已恢复，确认单次授权”\n> ').strip()!='官方App已恢复，确认单次授权':raise APIError('trial_cancelled')
+        confirm_keyword('AUTHORIZE')
         api.login();api.allow_login=False
         print('授权成功，Token 已保存。请检查官方 App 是否仍能正常使用。不会自动重复登录。')
 
