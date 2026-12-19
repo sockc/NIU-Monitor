@@ -283,7 +283,7 @@ class HealthTest(unittest.TestCase):
         with patch.object(b,'api',side_effect=send) as api:
             b.heartbeat();b.heartbeat();self.assertEqual(api.call_count,2)
             self.assertEqual(self.store.get('auth_incident')['sent'],[43])
-            b.alert_retry[42]=0;api.side_effect=None;b.heartbeat()
+            b.alert_retry[('auth_incident',42)]=0;api.side_effect=None;b.heartbeat()
             self.assertEqual(api.call_count,3)
             self.assertEqual(set(self.store.get('auth_incident')['sent']),{42,43})
         http.assert_not_called()
@@ -399,5 +399,102 @@ class RefreshTest(unittest.TestCase):
         with contextlib.redirect_stdout(buf):niu.print_auth_meta(a)
         self.assertNotIn('secret-access',buf.getvalue());self.assertIn('来源未知',buf.getvalue())
         http.assert_not_called()
+
+
+
+class AutoRefreshTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup)
+        root=Path(self.tmp.name);self.auth=niu.AuthCache(root/'auth.json','cfg')
+        self.store=niu.Store(root/'db');self.addCleanup(self.store.close);self.wall=niu.time.time()
+        self.owner={'status':0,'data':{'items':[{'sn_id':'x','isMaster':True}]}}
+        self.renewed={'status':0,'data':{'token':{'access_token':'new','refresh_token':'r2','token_expires_in':int(self.wall)+7*86400,'refresh_token_expires_in':int(self.wall)+30*86400}}}
+    def bot(self,ttl=3600,refresh_ttl=30*86400,result='retained',source='token_expires_in',last=None,enabled=True,pause=0):
+        self.auth.save('access',self.wall+ttl,0,self.wall+pause if pause else 0,refresh_token='r',refresh_expires_at=self.wall+refresh_ttl if refresh_ttl is not None else None,expiry_source=source,refresh_result=result,last_refresh_at=last)
+        return niu.Bot(C,self.store,self.auth,auto_refresh=enabled)
+    @patch('niu.http')
+    def test_rc6_fresh_upgrade_no_immediate_refresh(self,http):
+        b=self.bot(ttl=7*86400-60);http.return_value=self.owner;b.heartbeat()
+        self.assertEqual(http.call_count,1);self.assertTrue(http.call_args.args[0].endswith('/scooter/list'))
+        self.assertAlmostEqual(b.niu.auto_refresh_at()-niu.time.time(),6*86400-60,delta=2)
+        self.assertIn('自动续期：已开启',b.health())
+    @patch('niu.http')
+    def test_due_preflight_refresh_verify_once_and_notice(self,http):
+        b=self.bot();http.side_effect=[self.owner,self.renewed,self.owner]
+        with patch.object(b,'api') as api:
+            b.heartbeat();b.heartbeat()
+            self.assertEqual(api.call_count,1);self.assertIn('自动续期成功',api.call_args.args[1]['text'])
+            self.assertEqual(http.call_count,3)
+        self.assertEqual(http.call_args_list[1].args[2],{'app_id':'niu_ktdrr960','grant_type':'refresh_token','refresh_token':'r'})
+        self.assertTrue(b.verified);self.assertEqual(self.auth.load()['token'],'new')
+        self.assertGreater(b.niu.auto_refresh_at()-niu.time.time(),5*86400)
+        self.assertIsNotNone(self.auth.load()['last_refresh_at'])
+        http.side_effect=None;http.return_value=self.owner
+        restarted=niu.Bot(C,self.store,self.auth,auto_refresh=True)
+        with patch.object(restarted,'api') as api:restarted.heartbeat();api.assert_not_called()
+        self.assertEqual(http.call_count,4)
+    @patch('niu.http')
+    def test_never_renew_unverified_unknown_or_disabled(self,http):
+        http.return_value=self.owner
+        for opts in ({'enabled':False},{'result':'issued'},{'source':'fallback'},{'refresh_ttl':None},{'refresh_ttl':-1},{'result':'review_required'},{'last':self.wall},{'ttl':-1}):
+            b=self.bot(**opts);http.reset_mock()
+            with patch.object(b,'api'):b.heartbeat()
+            self.assertFalse(any('oauth2/token' in c.args[0] for c in http.call_args_list))
+    @patch('niu.http')
+    def test_earlier_refresh_expiry_schedules(self,http):
+        b=self.bot(ttl=7*86400,refresh_ttl=3600);self.assertLess(b.niu.auto_refresh_at(),niu.time.time())
+        http.side_effect=[self.owner,self.renewed,self.owner]
+        with patch.object(b,'api'):b.heartbeat()
+        self.assertEqual(http.call_count,3)
+    @patch('niu.http')
+    def test_preflight_rejected_no_refresh(self,http):
+        b=self.bot();http.side_effect=niu.APIError('http_error',401)
+        with patch.object(b,'api'):b.heartbeat();b.heartbeat()
+        self.assertEqual(http.call_count,1);self.assertIsNone(self.auth.load()['refresh_token'])
+    @patch('niu.http')
+    def test_rate_pause_prevents_automatic_renewal(self,http):
+        b=self.bot(pause=1800)
+        with patch.object(b,'api'):b.heartbeat()
+        http.assert_not_called()
+    @patch('niu.http')
+    def test_refresh_failure_no_retry_even_restart(self,http):
+        b=self.bot();http.side_effect=[self.owner,niu.APIError('network_or_json_error')]
+        with patch.object(b,'api') as api:
+            b.heartbeat();b.heartbeat();self.assertEqual(api.call_count,1);self.assertIn('续期失败',api.call_args.args[1]['text'])
+        self.assertEqual(http.call_count,2);self.assertFalse(b.niu.refresh_available())
+        restart=niu.Bot(C,self.store,self.auth,auto_refresh=True)
+        with patch.object(restart,'api') as api:restart.heartbeat();api.assert_not_called()
+        self.assertEqual(http.call_count,2)
+    @patch('niu.http')
+    def test_refresh_rate_limit_no_retry(self,http):
+        b=self.bot();http.side_effect=[self.owner,{'status':20021}]
+        with patch.object(b,'api') as api:b.heartbeat();self.assertIn('续期失败',api.call_args.args[1]['text'])
+        self.assertGreater(b.niu.read_after-niu.time.monotonic(),1798)
+        with self.assertRaisesRegex(niu.APIError,'refresh_failed'):b.snapshot()
+        self.assertEqual(http.call_count,2)
+    @patch('niu.http')
+    def test_unusual_short_response_manual_review_no_loop(self,http):
+        b=self.bot();http.side_effect=[self.owner,{'data':{'token':{'access_token':'short','expires_in':3600}}},self.owner]
+        with patch.object(b,'api') as api:
+            b.heartbeat();b.heartbeat();self.assertIn('人工核对',api.call_args.args[1]['text'])
+        self.assertEqual(http.call_count,3);self.assertEqual(self.auth.load()['refresh_result'],'review_required')
+        self.assertIsNone(b.niu.auto_refresh_at())
+    @patch('niu.http')
+    def test_verify_failure_no_success_notice_no_auth_retry(self,http):
+        b=self.bot();http.side_effect=[self.owner,self.renewed,niu.APIError('network_or_json_error')]
+        with patch.object(b,'api') as api:
+            b.heartbeat();b.heartbeat();api.assert_not_called()
+            self.assertEqual(http.call_count,3)
+            b.next_probe=0;b.retry_after=0;http.side_effect=None;http.return_value=self.owner;b.heartbeat()
+            self.assertEqual(http.call_count,4);self.assertIn('自动续期成功',api.call_args.args[1]['text'])
+    @patch('niu.http')
+    def test_interrupted_cache_never_replays(self,http):
+        self.auth.save(None,0,0,refresh_result='failed_or_interrupted',last_refresh_at=self.wall)
+        b=niu.Bot(C,self.store,self.auth,auto_refresh=True)
+        with patch.object(b,'api') as api:b.heartbeat();self.assertIn('续期失败',api.call_args.args[1]['text'])
+        http.assert_not_called()
+    @patch('niu.http')
+    def test_health_no_live_renewal(self,http):
+        b=self.bot();self.assertIn('计划续期',b.health());http.assert_not_called()
 
 if __name__=="__main__":unittest.main()

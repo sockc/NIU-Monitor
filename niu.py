@@ -1,4 +1,4 @@
-"""NIU Monitor 0.3.0-rc6: owner-only, read-only cloud client and Telegram bot."""
+"""NIU Monitor 0.3.0-rc7: owner-only, read-only cloud client and Telegram bot."""
 import argparse
 import contextlib
 import datetime as dt
@@ -22,7 +22,7 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-VERSION = '0.3.0-rc6'
+VERSION = '0.3.0-rc7'
 ROOT = Path(os.environ.get('NIU_ROOT', Path(__file__).resolve().parent))
 CFG = ROOT / 'config' / 'config.json'
 DATA = ROOT / 'data'
@@ -127,8 +127,8 @@ class AuthCache:
             r=json.loads(self.path.read_text())
             return r if isinstance(r,dict) and r.get('binding')==self.binding else {}
         except (ValueError,OSError):return {}
-    def save(self,token,expires_at,not_before,read_after=0,refresh_token=None,refresh_expires_at=None,expiry_source='legacy',refresh_result='unknown'):
-        atomic_write(self.path,json.dumps({'binding':self.binding,'token':token,'expires_at':expires_at,'not_before':not_before,'read_after':read_after,'refresh_token':refresh_token,'refresh_expires_at':refresh_expires_at,'expiry_source':expiry_source,'refresh_result':refresh_result}).encode())
+    def save(self,token,expires_at,not_before,read_after=0,refresh_token=None,refresh_expires_at=None,expiry_source='legacy',refresh_result='unknown',last_refresh_at=None):
+        atomic_write(self.path,json.dumps({'binding':self.binding,'token':token,'expires_at':expires_at,'not_before':not_before,'read_after':read_after,'refresh_token':refresh_token,'refresh_expires_at':refresh_expires_at,'expiry_source':expiry_source,'refresh_result':refresh_result,'last_refresh_at':last_refresh_at}).encode())
 
 def local_auth_cache():
     # Bind token to the exact configuration revision; host and container see the same mounted file.
@@ -148,8 +148,10 @@ def login_error(r):
 # The community NIU adapter uses expires_in (seconds). EVCC documents
 # token_expires_in as Unix seconds. Never treat an unknown field as proof of validity.
 MAX_ACCESS_SECONDS=30*86400
+AUTO_REFRESH_MARGIN=86400
+AUTO_REFRESH_MIN_INTERVAL=86400
 EXPIRY_SOURCES={'legacy','expires_in','token_expires_in','both','fallback'}
-REFRESH_RESULTS={'unknown','issued','missing','rotated','retained','failed_or_interrupted'}
+REFRESH_RESULTS={'unknown','issued','missing','rotated','retained','failed_or_interrupted','review_required'}
 
 def positive_int(v):
     if type(v) is int:return v if v>0 else None
@@ -186,7 +188,7 @@ def token_response(r):
 class Niu:
     def __init__(self,c,auth_cache=None,allow_login=False,allow_refresh=False):
         self.allow_login=allow_login; self.allow_refresh=allow_refresh; self.c=c; self.token=None; self.expires=0; self.next_login=0; self.read_after=0; self.auth_cache=auth_cache
-        self.refresh_token=None;self.refresh_expires_at=None;self.expiry_source='legacy';self.refresh_result='unknown'
+        self.refresh_token=None;self.refresh_expires_at=None;self.expiry_source='legacy';self.refresh_result='unknown';self.last_refresh_at=None
         if auth_cache:
             saved=auth_cache.load(); wall=time.time(); now=time.monotonic()
             t=saved.get('token'); end=saved.get('expires_at'); cooldown=saved.get('not_before')
@@ -200,12 +202,14 @@ class Niu:
             source=saved.get('expiry_source');result=saved.get('refresh_result')
             if isinstance(source,str) and source in EXPIRY_SOURCES:self.expiry_source=source
             if isinstance(result,str) and result in REFRESH_RESULTS:self.refresh_result=result
+            last=saved.get('last_refresh_at')
+            if type(last) in (int,float) and 0<last<=wall+60:self.last_refresh_at=last
             read_after=saved.get('read_after')
             if type(read_after) in (int,float) and 0<read_after-wall<=1801:self.read_after=now+read_after-wall
     def persist_auth(self):
         if self.auth_cache:
             now=time.monotonic();wall=time.time()
-            self.auth_cache.save(self.token,wall+max(0,self.expires-now),wall+max(0,self.next_login-now),wall+max(0,self.read_after-now),self.refresh_token,self.refresh_expires_at,self.expiry_source,self.refresh_result)
+            self.auth_cache.save(self.token,wall+max(0,self.expires-now),wall+max(0,self.next_login-now),wall+max(0,self.read_after-now),self.refresh_token,self.refresh_expires_at,self.expiry_source,self.refresh_result,self.last_refresh_at)
     def invalidate(self):
         self.token=None;self.expires=0;self.refresh_token=None;self.refresh_expires_at=None;self.refresh_result='missing';self.persist_auth()
     def refresh_available(self):
@@ -223,7 +227,7 @@ class Niu:
         if not self.allow_login:raise APIError('manual_authorization_required')
         now=time.monotonic()
         if now < self.next_login or now < self.read_after: raise APIError('login_cooldown')
-        self.token=None;self.expires=0;self.refresh_token=None;self.refresh_expires_at=None;self.refresh_result='unknown';self.next_login=now+60;self.persist_auth()
+        self.token=None;self.expires=0;self.refresh_token=None;self.refresh_expires_at=None;self.refresh_result='unknown';self.last_refresh_at=None;self.next_login=now+60;self.persist_auth()
         try:
             r=http('https://account.niu.com/v3/api/oauth2/token','POST',{'account':self.c['account'],'password':hashlib.md5(self.c['password'].encode()).hexdigest(),'grant_type':'password','scope':'base','app_id':'niu_ktdrr960'},form=True)
             t=token_response(r)
@@ -234,7 +238,7 @@ class Niu:
         self.store_token(t)
         if not self.token:raise APIError('access_lifetime_unusable')
     def refresh_once(self):
-        # Only the interactive CLI enables this. Never call from query or Bot.
+        # Only the interactive CLI or the explicitly enabled scheduled Bot may arm this.
         if not self.allow_refresh:raise APIError('manual_refresh_required')
         self.allow_refresh=False
         now=time.monotonic()
@@ -244,15 +248,25 @@ class Niu:
         # A timeout/crash may have rotated the credential. Consume local copy before sending.
         # Fail closed without automatically reusing the refresh token or password.
         self.token=None;self.expires=0;self.refresh_token=None;self.refresh_expires_at=None
-        self.refresh_result='failed_or_interrupted';self.next_login=now+300;self.persist_auth()
+        self.refresh_result='failed_or_interrupted';self.last_refresh_at=time.time();self.next_login=now+300;self.persist_auth()
         try:
             r=http('https://account.niu.com/v3/api/oauth2/token','POST',{'app_id':'niu_ktdrr960','grant_type':'refresh_token','refresh_token':old},form=True)
             t=token_response(r)
+            if access_ttl(t,time.time())[0]<=0:raise APIError('access_lifetime_unusable')
         except APIError as ex:
             if ex.status in (429,20021) or ex.kind=='login_rate_limited':self.read_after=time.monotonic()+1800
             self.persist_auth();raise
         self.store_token(t,old,old_expiry)
-        if not self.token:raise APIError('access_lifetime_unusable')
+        if not self.token:
+            self.refresh_token=None;self.refresh_expires_at=None;self.refresh_result='failed_or_interrupted';self.persist_auth();raise APIError('access_lifetime_unusable')
+    def auto_refresh_at(self):
+        # Only auto-renew a previously successful refresh session with known, valid deadlines.
+        if not self.auth_cache or self.refresh_result not in ('retained','rotated') or self.expiry_source not in ('expires_in','token_expires_in','both') or not self.refresh_available() or self.refresh_expires_at is None:return None
+        now=time.monotonic();wall=time.time()
+        if not self.token or self.expires<=now:return None
+        deadline=min(wall+self.expires-now,self.refresh_expires_at)
+        due=max(deadline-AUTO_REFRESH_MARGIN,(self.last_refresh_at or 0)+AUTO_REFRESH_MIN_INTERVAL)
+        return due if due<deadline else None
     def query(self,path,params=None):
         if path not in ('/v5/scooter/list','/v5/scooter/motor_data/index_info'):
             raise APIError('endpoint_not_allowed')
@@ -427,13 +441,14 @@ AUTH_ALERTS={
     'manual_authorization_required':'Token 未授权、过期或已被云端拒绝。小牛请求已暂停；请先检查官方 App，再在 VPS 查看授权状态；如有续期凭据可手动试验，否则仅在账号正常时授权。',
     'cloud_access_restricted':'小牛云端拒绝访问，已暂停请求。请检查官方 App 或联系官方客服，不要反复授权。',
     'cloud_read_paused':'小牛云端限流，已暂停读取30分钟；不自动密码登录。',
+    'refresh_failed':'续期失败或中断，小牛请求已暂停；不会重试或回退密码登录。请检查官方 App 及 VPS 授权状态。',
 }
 
 def utc_now():return dt.datetime.now(dt.timezone.utc).isoformat()
 
 class Bot:
-    def __init__(self,c,store,auth_cache=None):
-        self.c=c; self.store=store; self.niu=Niu(c,auth_cache); self.url='https://api.telegram.org/bot'+c['telegram_token']+'/'
+    def __init__(self,c,store,auth_cache=None,auto_refresh=False):
+        self.auto_refresh=auto_refresh;self.c=c; self.store=store; self.niu=Niu(c,auth_cache); self.url='https://api.telegram.org/bot'+c['telegram_token']+'/'
         self.offset=store.get('offset'); self.last_query=0; self.cache=None
         self.next_probe=0;self.retry_after=0;self.started=utc_now();self.alert_retry={};self.verified=False
     def api(self,method,params):
@@ -442,6 +457,7 @@ class Bot:
         if r.get('ok') is not True: raise APIError('telegram_error')
         return r.get('result')
     def auth_problem(self):
+        if not self.niu.token and self.niu.refresh_result=='failed_or_interrupted':return 'refresh_failed'
         if time.monotonic()<self.niu.read_after:return 'cloud_read_paused'
         if not self.niu.token or time.monotonic()>=self.niu.expires:
             incident=self.store.get('auth_incident')
@@ -463,8 +479,10 @@ class Bot:
         self.store.set('cloud_health',{'state':'ok','checked_at':now})
         self.store.set('cloud_last_success',now)
         self.store.set('auth_incident',None)
-        self.alert_retry={}
+        self.alert_retry={k:v for k,v in self.alert_retry.items() if k[0]!='auth_incident'}
         self.retry_after=0;self.next_probe=time.monotonic()+PROBE_INTERVAL
+        notice=self.store.get('refresh_notice')
+        if isinstance(notice,dict) and notice.get('attempt')==self.niu.last_refresh_at and notice.get('verified') is False:self.store.set('refresh_notice',dict(notice,verified=True))
     def snapshot(self):
         problem=self.auth_problem()
         if problem:
@@ -478,30 +496,65 @@ class Bot:
             except APIError as ex:self.mark_failure(ex.kind);raise
             self.mark_success()
         return self.cache
-    def heartbeat(self):
-        # Check local expiry every poll cycle; one owner-list request at most every 30 min.
-        # No wake-up, location fetch, password login or control command.
+    def maybe_auto_refresh(self):
+        due=self.niu.auto_refresh_at() if self.auto_refresh else None
         now=time.monotonic()
-        problem=self.auth_problem()
-        if problem:
-            incident=self.store.get('auth_incident')
-            if not isinstance(incident,dict) or incident.get('kind')!=problem:self.mark_failure(problem)
-        elif now>=self.next_probe and now>=self.retry_after:
-            try:self.niu.owner_vehicle()
-            except APIError as ex:self.mark_failure(ex.kind)
-            else:self.mark_success()
+        if due is None or time.time()<due or now<max(self.retry_after,self.niu.next_login,self.niu.read_after):return False
+        # Fresh owner read before any authentication request: no refresh after rejection.
+        try:self.niu.owner_vehicle()
+        except APIError as ex:self.mark_failure(ex.kind);return True
+        # Discard cached vehicle response from previous auth generation.
+        self.cache=None;self.verified=False
+        self.niu.allow_refresh=True
+        try:self.niu.refresh_once()
+        except APIError as ex:
+            LOG.warning('自动续期停止：%s (%s)',ex.kind,ex.status or '-')
+            # Never retry an attempted authentication, including after a restart.
+            self.mark_failure(self.auth_problem() or 'refresh_failed');return True
+        # Unexpected short/unknown lifetimes or missing refresh token require manual review,
+        # not a loop of authentication attempts.
+        if self.niu.auto_refresh_at() is None:
+            self.niu.refresh_result='review_required';self.niu.persist_auth()
+        self.alert_retry={k:v for k,v in self.alert_retry.items() if k[0]!='refresh_notice'}
+        self.store.set('refresh_notice',{'attempt':self.niu.last_refresh_at,'verified':False,'review':self.niu.refresh_result=='review_required','sent':[]})
+        try:self.niu.owner_vehicle()
+        except APIError as ex:self.mark_failure(ex.kind)
+        else:self.mark_success()
+        return True
+    def heartbeat(self):
+        # Low-frequency owner read; credential renewal only via the gated scheduled path.
+        # Never wake or control the vehicle, and never auto-submit a password.
+        now=time.monotonic()
+        if not self.maybe_auto_refresh():
+            problem=self.auth_problem()
+            if problem:
+                incident=self.store.get('auth_incident')
+                if not isinstance(incident,dict) or incident.get('kind')!=problem:self.mark_failure(problem)
+            elif now>=self.next_probe and now>=self.retry_after:
+                try:self.niu.owner_vehicle()
+                except APIError as ex:self.mark_failure(ex.kind)
+                else:self.mark_success()
         self.notify_incident()
+        self.notify_refresh()
+    def send_notice(self,key,record,out):
+        sent=record.get('sent',[])
+        for owner in set(self.c['owner_ids']):
+            retry_key=(key,owner)
+            if owner in sent or time.monotonic()<self.alert_retry.get(retry_key,0):continue
+            self.alert_retry[retry_key]=time.monotonic()+FAILURE_RETRY
+            try:self.api('sendMessage',{'chat_id':owner,'text':out})
+            except APIError as ex:LOG.warning('认证通知发送失败：%s (%s)',ex.kind,ex.status or '-');continue
+            sent.append(owner)
+            self.store.set(key,dict(record,sent=sent))
     def notify_incident(self):
         incident=self.store.get('auth_incident')
         if not isinstance(incident,dict) or incident.get('kind') not in AUTH_ALERTS or self.auth_problem()!=incident['kind']:return
-        sent=incident.get('sent',[])
-        for owner in set(self.c['owner_ids']):
-            if owner in sent or time.monotonic()<self.alert_retry.get(owner,0):continue
-            self.alert_retry[owner]=time.monotonic()+FAILURE_RETRY
-            try:self.api('sendMessage',{'chat_id':owner,'text':'⚠️ NIU Monitor 登录状态\n'+AUTH_ALERTS[incident['kind']]+'\n官方微信报警不由本服务负责。'})
-            except APIError as ex:LOG.warning('认证通知发送失败：%s (%s)',ex.kind,ex.status or '-');continue
-            sent.append(owner)
-            self.store.set('auth_incident',dict(incident,sent=sent))
+        self.send_notice('auth_incident',incident,'⚠️ NIU Monitor 登录状态\n'+AUTH_ALERTS[incident['kind']]+'\n官方微信报警不由本服务负责。')
+    def notify_refresh(self):
+        notice=self.store.get('refresh_notice')
+        if not isinstance(notice,dict) or notice.get('verified') is not True or notice.get('attempt')!=self.niu.last_refresh_at or self.auth_problem():return
+        suffix='；续期条件异常，后续自动续期已暂停，请人工核对。' if notice.get('review') else '；后续按有效期自动安排。'
+        self.send_notice('refresh_notice',notice,'NIU Monitor 自动续期成功\n新 Token 已通过云端车主验证'+suffix+'\n没有重新提交密码。')
     def health(self):
         state=self.store.get('cloud_health')
         problem=self.auth_problem()
@@ -514,7 +567,10 @@ class Bot:
             'Telegram：运行中','小牛：'+current,
             'Token 本地剩余：'+str(ttl//60)+' 分 '+str(ttl%60)+' 秒',
             '有效期来源：'+expiry_label(self.niu.expiry_source),
-            '续期凭据：'+('已保存（仅手动试验）' if self.niu.refresh_available() else '不可用'),
+            '续期凭据：'+('已保存' if self.niu.refresh_available() else '不可用'),
+            '自动续期：'+('已开启' if self.auto_refresh else '关闭'),
+            '计划续期：'+(local_time(self.niu.auto_refresh_at())+'（北京时间）' if self.auto_refresh and self.niu.auto_refresh_at() else '暂无计划／需人工核对'),
+            '最近续期尝试：'+local_time(self.niu.last_refresh_at)+'（北京时间）',
             '请求暂停剩余：'+str(math.ceil(max(0,self.niu.read_after-now,self.retry_after-now)))+' 秒',
             '最近云端成功：'+local_time(self.store.get('cloud_last_success'))+'（北京时间）',
             '云端检查：低频只读；自动密码登录关闭',
@@ -685,7 +741,8 @@ def print_auth_meta(api):
     print('续期凭据：'+('已保存（不显示内容）' if api.refresh_available() else '不可用'))
     print('续期有效期：'+(local_time(api.refresh_expires_at)+'（北京时间，按绝对时间解析）' if api.refresh_expires_at else '未知'))
     print('续期字段结果：'+api.refresh_result)
-    print('自动续期：关闭，仅支持人工单次试验')
+    print('自动续期候选时间：'+(local_time(api.auto_refresh_at())+'（北京时间，实际取决于 Bot 开关）' if api.auto_refresh_at() else '暂无计划／需人工核对'))
+    print('最近续期尝试：'+local_time(api.last_refresh_at)+'（北京时间）')
 
 def auth_status():
     with exclusive():
@@ -775,7 +832,7 @@ def restore(path):
             # Host-specific status/notification deduplication must not follow migration.
             conn=sqlite3.connect(stage)
             try:
-                with conn:conn.execute("DELETE FROM meta WHERE key IN ('cloud_health','cloud_last_success','auth_incident')")
+                with conn:conn.execute("DELETE FROM meta WHERE key IN ('cloud_health','cloud_last_success','auth_incident','refresh_notice')")
             finally:conn.close()
             atomic_write(DB,stage.read_bytes())
             try:atomic_write(CFG,config)
@@ -806,7 +863,7 @@ def main():
         else:
             with exclusive():
                 c=read_config();store=Store()
-                try: Bot(c,store,local_auth_cache()).run()
+                try: Bot(c,store,local_auth_cache(),auto_refresh=os.environ.get('NIU_AUTO_REFRESH')=='1').run()
                 finally:store.close()
     except KeyboardInterrupt:return 0
     except (APIError,ValueError,FileNotFoundError,PermissionError,subprocess.CalledProcessError) as ex:
