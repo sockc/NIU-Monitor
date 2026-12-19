@@ -45,6 +45,41 @@ class Test(unittest.TestCase):
     def test_no_unauthorized_requests(self,http):
         b=niu.Bot(C,type('S',(),{'get':lambda *_:None})());b.handle({'message':{'chat':{'id':99,'type':'private'},'from':{'id':99},'text':'/status'}});http.assert_not_called()
 
+class TelegramMenuTest(unittest.TestCase):
+    def setUp(self):
+        self.bot=niu.Bot(C,type('S',(),{'get':lambda *_:None})())
+        self.snap={'model':'FX','expire_time':'2027-01-01','data':{'postion':{'lat':'23.13','lng':'113.28'},'gpsTimestamp':1797671887624,'infoTimestamp':1797671887624,'isConnected':True,'batteries':{'compartmentA':{'isConnected':True,'batteryCharging':49}}},'queried_at':'2026-12-19T09:19:36.995059+00:00'}
+    def msg(self,command='/start',sender=42,chat_type='private'):
+        return {'message':{'chat':{'id':sender,'type':chat_type},'from':{'id':sender},'text':command}}
+    def cb(self,action='status',sender=42,chat_type='private'):
+        return {'callback_query':{'id':'abc','from':{'id':sender},'data':action,'message':{'chat':{'id':sender,'type':chat_type},'message_id':9,'text':'previous'}}}
+    def test_start_panel(self):
+        with patch.object(self.bot,'snapshot',return_value=self.snap),patch.object(self.bot,'api') as api:
+            self.bot.handle(self.msg());method,params=api.call_args.args
+            self.assertEqual(method,'sendMessage');self.assertEqual(params['chat_id'],42);self.assertEqual(params['reply_markup'],niu.MENU);self.assertIn('49%',params['text']);self.assertIn('0.2.0',params['text'])
+    def test_callback_ack_and_edit(self):
+        with patch.object(self.bot,'snapshot',return_value=self.snap),patch.object(self.bot,'api') as api:
+            self.bot.handle(self.cb('battery'));self.assertEqual([x.args[0] for x in api.call_args_list],['answerCallbackQuery','editMessageText']);self.assertIn('电池详情',api.call_args.args[1]['text'])
+    def test_callback_rejects_nonowner_and_group_and_unknown_action(self):
+        with patch.object(self.bot,'snapshot') as snap,patch.object(self.bot,'api') as api:
+            for cb in (self.cb('location',99),self.cb('location',42,'group'),self.cb('unlock'),self.cb('location',43)):
+                self.bot.handle(cb)
+            snap.assert_not_called();api.assert_not_called()
+    def test_location_pin_with_time(self):
+        with patch.object(self.bot,'snapshot',return_value=self.snap),patch.object(self.bot,'api') as api:
+            self.bot.handle(self.cb('location'));self.assertEqual([x.args[0] for x in api.call_args_list],['answerCallbackQuery','sendMessage','sendLocation']);pin=api.call_args.args[1];self.assertEqual(pin['chat_id'],42);self.assertAlmostEqual(pin['latitude'],23.13,places=1);self.assertNotEqual(pin['longitude'],113.28);self.assertIn('最后已知',api.call_args_list[1].args[1]['text'])
+    def test_invalid_location_no_pin(self):
+        snap=dict(self.snap,data={'postion':{'lat':0,'lng':0},'gpsTimestamp':0})
+        with patch.object(self.bot,'snapshot',return_value=snap),patch.object(self.bot,'api') as api:
+            self.bot.handle(self.cb('location'));self.assertEqual([x.args[0] for x in api.call_args_list],['answerCallbackQuery','editMessageText']);self.assertIn('未发送地图',api.call_args.args[1]['text'])
+    def test_service_expiry(self):
+        self.assertIn('2027-01-01',niu.format_service(self.snap));self.assertIn('时区未确认',niu.format_service(self.snap))
+    def test_location_timestamp_required(self):
+        for ts in (None,0,1799999999999):
+            s=dict(self.snap,data=dict(self.snap['data'],gpsTimestamp=ts));self.assertIsNone(niu.location_info(s))
+    def test_readonly_path_gate_unchanged(self):
+        self.assertNotIn('unlock',niu.ACTIONS); self.assertNotIn('lock',niu.ACTIONS)
+
 class BackupTest(unittest.TestCase):
     def test_backup_restore_structure(self):
         self.roundtrip(False)

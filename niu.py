@@ -1,4 +1,4 @@
-"""NIU Monitor 0.1.0: owner-only, read-only cloud client and Telegram bot."""
+"""NIU Monitor 0.2.0: owner-only, read-only cloud client and Telegram bot."""
 import argparse
 import contextlib
 import datetime as dt
@@ -7,6 +7,7 @@ import getpass
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import signal
@@ -20,7 +21,7 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-VERSION = '0.1.1'
+VERSION = '0.2.0'
 ROOT = Path(os.environ.get('NIU_ROOT', Path(__file__).resolve().parent))
 CFG = ROOT / 'config' / 'config.json'
 DATA = ROOT / 'data'
@@ -162,11 +163,11 @@ class Niu:
         return {'model':v.get('sku_name'), 'name':v.get('scooter_name'),'expire_time':v.get('expire_time'),'data':m,'queried_at':dt.datetime.now(dt.timezone.utc).isoformat()}
 
 def numeric(v):
-    if type(v) in (int,float) and __import__('math').isfinite(v): return v
+    if type(v) in (int,float) and math.isfinite(v): return v
     if isinstance(v,str) and re.fullmatch(r'-?\d+(?:\.\d+)?',v):
         try:
             x=float(v)
-            if __import__('math').isfinite(x):return int(x) if x.is_integer() else x
+            if math.isfinite(x):return int(x) if x.is_integer() else x
         except (ValueError,OverflowError):pass
     return None
 
@@ -224,6 +225,61 @@ def format_status(s):
     ctrl_text=f'{ctrl}%' if ctrl is not None and 0<=ctrl<=100 else '未知'
     return '\n'.join(['小牛车况（只读）',text_value(s.get('model')),'车辆状态：'+boolean(m.get('isConnected'),'在线','离线'),'通电：'+boolean(m.get('isAccOn'),'是','否'),'车锁：'+boolean(m.get('lockStatus'),'已锁定','未锁定'),'设防字段：'+boolean(m.get('isFortificationOn'),'1（待实车核对）','0（待实车核对）'),'充电：'+boolean(m.get('isCharging'),'是','否'),'动力电池：'+battery_soc(m),'中控电池：'+ctrl_text,'预计续航：'+number(m.get('estimatedMileage'))+' km（云端值）','车速：'+number(m.get('nowSpeed'))+' km/h（云端值）','前轮胎压：'+pressure_raw(m.get('front_wheel_pressure')),'后轮胎压：'+pressure_raw(m.get('back_wheel_pressure')),'车辆上报（北京时间）：'+local_time(m.get('infoTimestamp')),'上报距查询：'+age,'查询时间（北京时间）：'+local_time(s.get('queried_at')),'注意：查询成功不代表车况实时更新。'])
 
+def age_text(queried_at,uploaded_at):
+    q,u=parse_time(queried_at),parse_time(uploaded_at)
+    if not q or not u or u>q:return '上报时间不明'
+    age=int((q-u).total_seconds())
+    result=f'{age} 秒前' if age<60 else f'{age//60} 分 {age%60} 秒前'
+    return result+(' · 数据较旧' if age>=300 else '')
+
+MENU={'inline_keyboard':[
+    [{'text':'🔄 车况刷新','callback_data':'status'},{'text':'📍 车辆定位','callback_data':'location'}],
+    [{'text':'🔋 电池详情','callback_data':'battery'},{'text':'📅 智能服务','callback_data':'service'}],
+    [{'text':'📋 完整车况','callback_data':'details'},{'text':'🏠 返回主页','callback_data':'home'}],
+]}
+COMMANDS={'/start':'home','/status':'status','/location':'location','/battery':'battery','/service':'service','/details':'details'}
+ACTIONS=frozenset(COMMANDS.values())
+
+def format_panel(s):
+    m=s['data']; state=boolean(m.get('isConnected'),'在线','离线'); lock=boolean(m.get('lockStatus'),'已锁定','未锁定'); power=boolean(m.get('isAccOn'),'已通电','未通电')
+    return '\n'.join(['NIU Monitor '+VERSION+' · '+text_value(s.get('model')),f'{state} | {lock} | {power}',f'🔋 {battery_soc(m)}  ·  续航 {number(m.get("estimatedMileage"))} km',f'充电：{boolean(m.get("isCharging"),"是","否")}  ·  车速：{number(m.get("nowSpeed"))} km/h',f'上报：{local_time(m.get("infoTimestamp"))}',f'数据年龄：{age_text(s.get("queried_at"),m.get("infoTimestamp"))}',f'查询：{local_time(s.get("queried_at"))}（北京时间）','官方微信负责实时报警；本面板只读。'])
+
+def format_battery(s):
+    m=s['data']; ctrl=numeric(m.get('centreCtrlBattery')); ctrl_text=f'{ctrl}%' if ctrl is not None and 0<=ctrl<=100 else '未知'
+    return '\n'.join(['🔋 电池详情','车辆：'+text_value(s.get('model')),'动力电池：'+battery_soc(m),'中控电池：'+ctrl_text,'充电：'+boolean(m.get('isCharging'),'是','否'),'估算续航：'+number(m.get('estimatedMileage'))+' km（云端值）','上报：'+local_time(m.get('infoTimestamp')),'数据年龄：'+age_text(s.get('queried_at'),m.get('infoTimestamp')),'本版未验证电压、电流或电池容量字段。'])
+
+def format_service(s):
+    v=s.get('expire_time'); parsed=parse_time(v)
+    if parsed: expiry=local_time(v)+'（北京时间）'
+    elif isinstance(v,str) and re.fullmatch(r'\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}(?::\d{2})?)?',v):expiry=v+'（云端原始日期，时区未确认）'
+    else: expiry='暂无可识别的到期日期'
+    return '📅 智能服务\n车辆：'+text_value(s.get('model'))+'\n服务到期：'+expiry+'\n实际套餐与续费以官方 App 为准。'
+
+def gcj_to_wgs(lat,lon):
+    # Standard approximate inverse of mainland GCJ-02 coordinate transform.
+    if not (0.8293<=lat<=55.8271 and 72.004<=lon<=137.8347):return lat,lon
+    x,y=lon-105,lat-35; root=math.sqrt(abs(x)); pi=math.pi
+    common=(20*math.sin(6*x*pi)+20*math.sin(2*x*pi))*2/3
+    dlat=-100+2*x+3*y+0.2*y*y+0.1*x*y+0.2*root+common
+    dlat+=(20*math.sin(y*pi)+40*math.sin(y*pi/3))*2/3+(160*math.sin(y*pi/12)+320*math.sin(y*pi/30))*2/3
+    dlon=300+x+2*y+0.1*x*x+0.1*x*y+0.1*root+common
+    dlon+=(20*math.sin(x*pi)+40*math.sin(x*pi/3))*2/3+(150*math.sin(x*pi/12)+300*math.sin(x*pi/30))*2/3
+    rad=lat*pi/180; magic=1-0.006693421622965943*math.sin(rad)**2; root=math.sqrt(magic); a=6378245.0
+    dlat=dlat*180/((a*(1-0.006693421622965943))/(magic*root)*pi)
+    dlon=dlon*180/(a/root*math.cos(rad)*pi)
+    return lat-dlat,lon-dlon
+
+def location_info(s):
+    m=s['data']; pos=m.get('postion'); stamp=parse_time(m.get('gpsTimestamp')); queried=parse_time(s.get('queried_at'))
+    if not isinstance(pos,dict) or not stamp or not queried or stamp>queried:return None
+    lat,lon=numeric(pos.get('lat')),numeric(pos.get('lng'))
+    if lat is None or lon is None or not (-90<lat<90 and -180<lon<180) or lat==0 or lon==0:return None
+    # Domestic API coordinates are treated as GCJ-02 by the mainland integration.
+    # Do not publish coordinates into chat text/logs; only send the private map pin.
+    lat,lon=gcj_to_wgs(lat,lon)
+    result='📍 最后已知车辆位置\nGPS 上报：'+local_time(m.get('gpsTimestamp'))+'（北京时间）\n数据年龄：'+age_text(s.get('queried_at'),m.get('gpsTimestamp'))+'\n国内坐标按 GCJ-02 转换为 WGS-84（近似），请与官方 App 对照。不代表车辆当前位置。'
+    return result,lat,lon
+
 def allowed(msg, owners):
     sender=msg.get('from',{}); chat=msg.get('chat',{})
     return isinstance(sender,dict) and isinstance(chat,dict) and chat.get('type')=='private' and type(sender.get('id')) is int and sender['id'] in owners and sender['id']==chat.get('id') and sender.get('is_bot') is not True
@@ -233,33 +289,60 @@ class Bot:
         self.c=c; self.store=store; self.niu=Niu(c); self.url='https://api.telegram.org/bot'+c['telegram_token']+'/'
         self.offset=store.get('offset'); self.last_query=0; self.cache=None
     def api(self,method,params):
-        if method not in ('getUpdates','sendMessage','getMe'):raise APIError('telegram_method_not_allowed')
+        if method not in ('getUpdates','sendMessage','getMe','answerCallbackQuery','editMessageText','sendLocation'):raise APIError('telegram_method_not_allowed')
         r=http(self.url+method,'POST',params,timeout=45)
         if r.get('ok') is not True: raise APIError('telegram_error')
         return r.get('result')
+    def snapshot(self):
+        now=time.monotonic()
+        if self.cache is None and self.last_query and now-self.last_query<15:raise APIError('query_cooldown')
+        if now-self.last_query>=15 or self.cache is None:
+            self.cache=None;self.last_query=now;self.cache=self.niu.snapshot()
+        return self.cache
+    def reply_panel(self,chat_id,out,msg=None):
+        params={'chat_id':chat_id,'text':out,'reply_markup':MENU}
+        if msg is not None and type(msg.get('message_id')) is int:
+            if msg.get('text')==out and msg.get('reply_markup')==MENU:return
+            self.api('editMessageText',dict(params,message_id=msg['message_id']))
+        else:self.api('sendMessage',params)
+    def action(self,action,chat_id,msg=None):
+        if action not in ACTIONS:return
+        loc=None
+        try:
+            snap=self.snapshot()
+            if action=='location':
+                loc=location_info(snap)
+                out=loc[0] if loc else '📍 暂无有效定位或 GPS 时间，未发送地图。'
+            elif action=='battery':out=format_battery(snap)
+            elif action=='service':out=format_service(snap)
+            elif action=='details':out=format_status(snap)
+            else:out=format_panel(snap)
+        except APIError as ex:out='暂时无法查询车辆（'+ex.kind+'）。请稍后再试。'
+        self.reply_panel(chat_id,out,None if loc else msg)
+        if loc:self.api('sendLocation',{'chat_id':chat_id,'latitude':loc[1],'longitude':loc[2]})
     def handle(self,update):
+        callback=update.get('callback_query')
+        if isinstance(callback,dict):
+            msg=callback.get('message');data=callback.get('data');qid=callback.get('id')
+            if not isinstance(msg,dict) or not allowed({'from':callback.get('from'),'chat':msg.get('chat')},self.c['owner_ids']):return
+            if not isinstance(qid,str) or not isinstance(data,str) or data not in ACTIONS or type(msg.get('message_id')) is not int:return
+            try:self.api('answerCallbackQuery',{'callback_query_id':qid})
+            except APIError as ex:
+                # Expired callback IDs must not cause endless replay after restart.
+                if ex.status==400:return
+                raise
+            self.action(data,msg['chat']['id'],msg);return
         msg=update.get('message')
         if not isinstance(msg,dict) or not allowed(msg,self.c['owner_ids']):return
         cmd=msg.get('text','').strip().split(maxsplit=1)[0] if isinstance(msg.get('text'),str) and msg['text'].strip() else ''
-        if cmd=='/start': out='NIU Monitor '+VERSION+'\n/status 查询车况\n本版本仅支持只读查询。车辆报警请使用官方微信。'
-        elif cmd=='/status':
-            try:
-                now=time.monotonic()
-                if self.cache is None and self.last_query and now-self.last_query<15:
-                    raise APIError('query_cooldown')
-                if now-self.last_query>=15 or self.cache is None:
-                    self.cache=None; self.last_query=now; self.cache=self.niu.snapshot()
-                out=format_status(self.cache)
-            except APIError as ex:out='暂时无法查询车辆（'+ex.kind+'）。请稍后再试。'
-        else:return
-        self.api('sendMessage',{'chat_id':msg['chat']['id'],'text':out})
+        if cmd in COMMANDS:self.action(COMMANDS[cmd],msg['chat']['id'])
     def run(self):
         self.api('getMe',{})
         LOG.info('Bot 验证成功，只读服务已启动')
         delay=2
         while True:
             try:
-                p={'timeout':30,'allowed_updates':['message']}
+                p={'timeout':30,'allowed_updates':['message','callback_query']}
                 if self.offset is not None:p['offset']=self.offset
                 updates=self.api('getUpdates',p)
                 if not isinstance(updates,list):raise APIError('invalid_updates')
@@ -267,7 +350,10 @@ class Bot:
                     if not isinstance(update,dict) or type(update.get('update_id')) is not int:continue
                     uid=update['update_id']
                     if self.offset is not None and uid<self.offset:continue
-                    self.handle(update)
+                    try:self.handle(update)
+                    except APIError as ex:
+                        if ex.status not in (400,403):raise
+                        LOG.warning('Telegram 单条消息拒绝（%s），跳过该只读请求',ex.status)
                     self.store.set('offset',uid+1); self.offset=uid+1
                 delay=2
             except APIError as ex:
