@@ -1,4 +1,4 @@
-"""NIU Monitor 0.3.0-rc11b: owner-only, read-only cloud client and Telegram bot."""
+"""NIU Monitor 0.3.0-rc11c: owner-only, read-only cloud client and Telegram bot."""
 import argparse
 import contextlib
 import datetime as dt
@@ -11,6 +11,7 @@ import math
 import os
 import re
 import signal
+import secrets
 import socket
 import ssl
 import stat
@@ -26,7 +27,7 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-VERSION = '0.3.0-rc11b'
+VERSION = '0.3.0-rc11c'
 ROOT = Path(os.environ.get('NIU_ROOT', Path(__file__).resolve().parent))
 CFG = ROOT / 'config' / 'config.json'
 DATA = ROOT / 'data'
@@ -403,14 +404,14 @@ MENU={'inline_keyboard':[
     [{'text':'🔄 车况刷新','callback_data':'status'},{'text':'📍 车辆定位','callback_data':'location'}],
     [{'text':'🔋 电池详情','callback_data':'battery'},{'text':'📅 智能服务','callback_data':'service'}],
     [{'text':'📋 完整车况','callback_data':'details'},{'text':'🏠 返回主页','callback_data':'home'}],
-    [{'text':'⚙️ 服务状态','callback_data':'health'}],
+    [{'text':'⚙️ 服务状态','callback_data':'health'},{'text':'🔑 控车试验','callback_data':'control'}],
 ]}
-COMMANDS={'/start':'home','/status':'status','/location':'location','/battery':'battery','/service':'service','/details':'details','/health':'health'}
+COMMANDS={'/start':'home','/status':'status','/location':'location','/battery':'battery','/service':'service','/details':'details','/health':'health','/control':'control'}
 ACTIONS=frozenset(COMMANDS.values())
 
 def format_panel(s):
     m=s['data']; state=boolean(m.get('isConnected'),'在线','离线'); lock=boolean(m.get('lockStatus'),'已锁定','未锁定'); power=boolean(m.get('isAccOn'),'已通电','未通电')
-    return '\n'.join(['NIU Monitor '+VERSION+' · '+text_value(s.get('model')),f'{state} | {lock} | {power}',f'🔋 {battery_soc(m)}  ·  续航 {number(m.get("estimatedMileage"))} km',f'充电：{boolean(m.get("isCharging"),"是","否")}  ·  车速：{number(m.get("nowSpeed"))} km/h',f'上报：{local_time(m.get("infoTimestamp"))}',f'数据年龄：{age_text(s.get("queried_at"),m.get("infoTimestamp"))}',f'查询：{local_time(s.get("queried_at"))}（北京时间）','官方微信负责实时报警；本面板只读。'])
+    return '\n'.join(['NIU Monitor '+VERSION+' · '+text_value(s.get('model')),f'{state} | {lock} | {power}',f'🔋 {battery_soc(m)}  ·  续航 {number(m.get("estimatedMileage"))} km',f'充电：{boolean(m.get("isCharging"),"是","否")}  ·  车速：{number(m.get("nowSpeed"))} km/h',f'上报：{local_time(m.get("infoTimestamp"))}',f'数据年龄：{age_text(s.get("queried_at"),m.get("infoTimestamp"))}',f'查询：{local_time(s.get("queried_at"))}（北京时间）','官方微信负责实时报警；控车仅限现场单次试验。'])
 
 def format_battery(s):
     m=s['data']; ctrl=numeric(m.get('centreCtrlBattery')); ctrl_text=f'{ctrl}%' if ctrl is not None and 0<=ctrl<=100 else '未知'
@@ -615,7 +616,7 @@ class Bot:
             '最近云端成功：'+local_time(self.store.get('cloud_last_success'))+'（北京时间）',
             '最近失败：'+last_failure,
             '云端检查：低频只读；自动密码登录关闭',
-            '车辆控制：Telegram 未开放','本次启动：'+local_time(self.started)+'（北京时间）',
+            '车辆控制：现场单次授权试验','本次启动：'+local_time(self.started)+'（北京时间）',
             '本页不主动请求小牛云端。'])
     def reply_panel(self,chat_id,out,msg=None):
         params={'chat_id':chat_id,'text':out,'reply_markup':MENU}
@@ -626,6 +627,7 @@ class Bot:
     def action(self,action,chat_id,msg=None):
         if action not in ACTIONS:return
         if action=='health':self.reply_panel(chat_id,self.health(),msg);return
+        if action=='control':self.control_panel(chat_id);return
         loc=None
         try:
             snap=self.snapshot()
@@ -641,25 +643,75 @@ class Bot:
             else:out=AUTH_ALERTS.get(ex.kind,'暂时无法查询车辆（'+read_error_label(ex.kind,ex.status)+'）。请稍后再试。')
         self.reply_panel(chat_id,out,None if loc else msg)
         if loc:self.api('sendLocation',{'chat_id':chat_id,'latitude':loc[1],'longitude':loc[2]})
+    def control_reply(self,owner,text,buttons=None):
+        try:self.api('sendMessage',{'chat_id':owner,'text':text,'reply_markup':{'inline_keyboard':buttons} if buttons else MENU})
+        except APIError as ex:raise APIError('control_telegram_delivery_failed',ex.status) from None
+    def control_panel(self,owner):
+        arm=active_arm(self.store,self.niu,owner,'armed')
+        if not arm:
+            self.control_reply(owner,'控车试验默认关闭。请本人在车旁通过 VPS 为指定动作创建5分钟单次授权。')
+            return
+        label=CONTROL_LABELS[arm['action']]
+        self.control_reply(owner,'现场控车试验：'+label+'\n授权到期：'+local_time(arm['expires_at'])+'（北京时间）\n仅限本人在车辆旁，停车稳固、无人骑乘、未充电。',[[{'text':label,'callback_data':'ctl:select:'+arm['nonce']}],[{'text':'取消授权','callback_data':'ctl:cancel:'+arm['nonce']}]])
+    def control_callback(self,data,owner):
+        if owner not in self.c['owner_ids']:return
+        match=re.fullmatch(r'ctl:(select|confirm|cancel):([0-9a-f]{24})',data)
+        if not match:return
+        phase,nonce=match.groups()
+        arm=active_arm(self.store,self.niu,owner,'confirm' if phase=='confirm' else 'armed' if phase=='select' else None)
+        if not arm or not secrets.compare_digest(arm['nonce'],nonce):
+            self.control_reply(owner,'本次授权已过期、已使用或无效；未发送控制指令。');return
+        if phase=='cancel':
+            self.store.set('telegram_arm',None)
+            self.control_reply(owner,'已取消现场控制授权，未发送指令。');return
+        # Consume the current nonce before any network call. Old messages cannot re-arm a trial.
+        self.store.set('telegram_arm',None)
+        try:
+            if self.auth_problem():raise APIError(self.auth_problem())
+            if time.monotonic()<self.retry_after:raise APIError('cloud_retry_wait')
+            if unresolved_trial(self.store):raise APIError('previous_trial_unresolved')
+            if phase=='select':
+                self.control_reply(owner,'正在只读核对车辆状态，若数据较旧最多等待约60秒；不会发送控制指令。')
+                snap=telegram_preflight(self.niu,arm)
+                data_age=telemetry_age(snap)
+                now=time.time();expires=min(arm['expires_at'],now+30)
+                if expires<=now:raise APIError('trial_confirmation_expired')
+                arm=dict(arm,phase='confirm',nonce=secrets.token_hex(12),confirmed_until=expires)
+                self.store.set('telegram_arm',arm)
+                label=CONTROL_LABELS[arm['action']]
+                self.control_reply(owner,f'确认{label}？\n车辆上报：{data_age:.1f} 秒前。\n本人必须仍在车旁，亲眼确认停车稳固、无人骑乘、未充电、周围安全；打开座桶或开机前确认未通电，关机前确认已通电且静止。\n30秒内确认，执行前再次复核。',[[{'text':'本人在车旁，确认'+label,'callback_data':'ctl:confirm:'+arm['nonce']}],[{'text':'取消','callback_data':'ctl:cancel:'+arm['nonce']}]])
+                return
+            # This callback is the final explicit on-site confirmation. No future queued control.
+            record=telegram_control_once(self.niu,arm,self.store)
+            self.cache=None;self.last_query=0
+            desc={'cloud_observed':'云端已观测到目标 ACC 状态，仍需现场核对。','ack_unverified':'云端已应答，实际动作仍需现场确认。','uncertain':'结果不明确，不得重发。'}[record['result']]
+            self.control_reply(owner,CONTROL_LABELS[arm['action']]+'：'+desc+'\n请求耗时 '+str(record['http_elapsed_seconds'])+' 秒。'+('\n请恢复安全状态后，在 VPS 使用 trial-resolve 清除未决记录。' if record['result']!='cloud_observed' else ''))
+        except APIError as ex:
+            if ex.kind=='control_telegram_delivery_failed':raise
+            if ex.kind not in CONTROL_REJECTIONS and ex.kind not in ('cloud_retry_wait','query_cooldown'):
+                self.mark_failure(ex.kind,ex.status)
+            self.control_reply(owner,'本次试验已停止（'+CONTROL_REJECTIONS.get(ex.kind,AUTH_ALERTS.get(ex.kind,read_error_label(ex.kind,ex.status)))+'）。不会自动重发。')
     def handle(self,update):
         callback=update.get('callback_query')
         if isinstance(callback,dict):
             msg=callback.get('message');data=callback.get('data');qid=callback.get('id')
             if not isinstance(msg,dict) or not allowed({'from':callback.get('from'),'chat':msg.get('chat')},self.c['owner_ids']):return
-            if not isinstance(qid,str) or not isinstance(data,str) or data not in ACTIONS or type(msg.get('message_id')) is not int:return
+            if not isinstance(qid,str) or not isinstance(data,str) or (data not in ACTIONS and not re.fullmatch(r'ctl:(select|confirm|cancel):[0-9a-f]{24}',data)) or type(msg.get('message_id')) is not int:return
             try:self.api('answerCallbackQuery',{'callback_query_id':qid})
             except APIError as ex:
                 # Expired callback IDs must not cause endless replay after restart.
                 if ex.status==400:return
                 raise
-            self.action(data,msg['chat']['id'],msg);return
+            if data.startswith('ctl:'):self.control_callback(data,msg['chat']['id'])
+            else:self.action(data,msg['chat']['id'],msg)
+            return
         msg=update.get('message')
         if not isinstance(msg,dict) or not allowed(msg,self.c['owner_ids']):return
         cmd=msg.get('text','').strip().split(maxsplit=1)[0] if isinstance(msg.get('text'),str) and msg['text'].strip() else ''
         if cmd in COMMANDS:self.action(COMMANDS[cmd],msg['chat']['id'])
     def run(self):
         self.api('getMe',{})
-        LOG.info('Bot 验证成功，只读服务已启动')
+        LOG.info('Bot 验证成功，服务已启动；控制默认关闭，仅本地单次授权')
         delay=2
         while True:
             try:
@@ -860,6 +912,118 @@ def stale_seat_cli():
             print('请现场观察座桶是否打开及实际打开耗时。不要重复发送；恢复安全状态后使用 trial-resolve 清除未决记录。')
         finally:store.close()
 
+CONTROL_LABELS={'seat':'打开座桶','acc-on':'开机','acc-off':'关机'}
+CONTROL_REJECTIONS={'control_precondition_failed':'车辆状态不符合条件','trial_confirmation_expired':'授权或确认已过期','vehicle_changed':'车辆身份已变化','previous_trial_unresolved':'上次试验未完成现场核对','control_auth_not_ready':'授权未就绪','control_wait_timeout':'等待新上报超时','control_not_allowed':'动作不允许'}
+TELEGRAM_ARM_SECONDS=300
+
+def unresolved_trial(store):
+    previous=store.get('last_trial')
+    return isinstance(previous,dict) and previous.get('result') in ('pending','uncertain','ack_unverified')
+
+def vehicle_digest(sn):
+    return hashlib.sha256(sn.encode()).hexdigest()
+
+def active_arm(store,api,owner,phase=None):
+    arm=store.get('telegram_arm');now=time.time()
+    if not isinstance(arm,dict) or not api.auth_cache or arm.get('binding')!=api.auth_cache.binding or arm.get('owner')!=owner or arm.get('action') not in CONTROL_LABELS:return None
+    if arm.get('phase') not in ('armed','confirm') or phase and arm['phase']!=phase:return None
+    if not isinstance(arm.get('nonce'),str) or not re.fullmatch(r'[0-9a-f]{24}',arm['nonce']):return None
+    end=arm.get('expires_at');created=arm.get('created_at')
+    if type(end) not in (int,float) or type(created) not in (int,float) or not created<=now<end<=created+TELEGRAM_ARM_SECONDS:return None
+    if arm['phase']=='confirm':
+        c=arm.get('confirmed_until')
+        if type(c) not in (int,float) or not now<c<=end or c-now>30:return None
+    return arm
+
+def telegram_arm_cli(action,owner=None):
+    if not sys.stdin.isatty() or not sys.stdout.isatty():raise APIError('interactive_required')
+    with exclusive():
+        c=read_config();owner=owner if owner is not None else c['owner_ids'][0] if len(set(c['owner_ids']))==1 else None
+        if type(owner) is not int or owner not in c['owner_ids']:raise ValueError('多个授权用户时必须指定 --owner 为白名单数字ID')
+        store=Store()
+        try:
+            if unresolved_trial(store):raise APIError('previous_trial_unresolved')
+            api=Niu(c,local_auth_cache());sn,v=api.owner_vehicle()
+            if not isinstance(v.get('sku_name'),str) or not v['sku_name'].startswith('FX 风速'):raise APIError('control_not_allowed')
+            print('单次 Telegram 现场授权：'+CONTROL_LABELS[action]+'。仅本人在车旁、停车稳固、无人骑乘、未充电、周围安全时启用。不是无人现场远程控制。')
+            print('授权有效5分钟，只能选中指定动作；Telegram 还需二次确认，超时自动失效。')
+            confirm_keyword('ARM')
+            now=time.time()
+            store.set('telegram_arm',{'owner':owner,'action':action,'vehicle':vehicle_digest(sn),'binding':api.auth_cache.binding,'created_at':now,'expires_at':now+TELEGRAM_ARM_SECONDS,'phase':'armed','nonce':secrets.token_hex(12)})
+            print('已创建一次性授权。启动 Bot 并在私人聊天发送 /control。')
+        finally:store.close()
+
+def telemetry_age(s):
+    stamp=parse_time(s['data'].get('infoTimestamp'))
+    return (dt.datetime.now(dt.timezone.utc)-stamp).total_seconds() if stamp else None
+
+def telegram_control_reasons(s,action):
+    age=telemetry_age(s)
+    if action=='seat' and age is not None and age>TRIAL_MAX_AGE:
+        return stale_seat_reasons(s)[0]
+    reasons=control_reasons(s,action)
+    if not isinstance(s.get('model'),str) or not s['model'].startswith('FX 风速'):reasons.append('车型未验收')
+    if action=='seat' and boolean(s['data'].get('lockStatus'),'yes','no')!='yes':reasons.append('车辆锁定未确认')
+    return reasons
+
+def telegram_preflight(api,arm):
+    if arm['action'] not in CONTROL_LABELS:raise APIError('control_not_allowed')
+    sn,v=api.owner_vehicle()
+    if vehicle_digest(sn)!=arm['vehicle']:raise APIError('vehicle_changed')
+    deadline=min(time.monotonic()+60,time.monotonic()+max(0,arm['expires_at']-time.time()))
+    for i in range(5):
+        if time.monotonic()>=deadline:raise APIError('control_wait_timeout')
+        snap=api.snapshot_for(sn,v);reasons=telegram_control_reasons(snap,arm['action'])
+        if not reasons and time.monotonic()<deadline:return snap
+        # Only wait for a stale timestamp on power controls; all other uncertainty stops.
+        if arm['action']=='seat' or reasons!=['上报时间超过30秒或无有效时间']:raise APIError('control_precondition_failed')
+        age=telemetry_age(snap)
+        if age is None or age<0:raise APIError('control_precondition_failed')
+        if i==4 or deadline-time.monotonic()<15:break
+        time.sleep(15)
+    raise APIError('control_wait_timeout')
+
+def telegram_control_once(api,arm,store):
+    action=arm.get('action')
+    if action not in CONTROL_LABELS:raise APIError('control_not_allowed')
+    if unresolved_trial(store):raise APIError('previous_trial_unresolved')
+    # The validated callback already consumed its arm; enforce deadline again at wire send.
+    wall=time.time();limit=min(arm['expires_at'],arm['confirmed_until'])
+    if not wall<limit or limit-wall>30:raise APIError('trial_confirmation_expired')
+    deadline=time.monotonic()+limit-wall
+    sn,v=api.owner_vehicle()
+    if vehicle_digest(sn)!=arm['vehicle']:raise APIError('vehicle_changed')
+    snap=api.snapshot_for(sn,v)
+    if telegram_control_reasons(snap,action):raise APIError('control_precondition_failed')
+    now=time.monotonic()
+    if now>=deadline:raise APIError('trial_confirmation_expired')
+    if not api.token or now>=api.expires or now<api.read_after:raise APIError('control_auth_not_ready')
+    before=parse_time(snap['data'].get('infoTimestamp'))
+    record={'action':action,'mode':'telegram_onsite','time':utc_now(),'result':'pending','data_age_seconds':round(telemetry_age(snap),1)}
+    store.set('last_trial',record)
+    start=time.monotonic()
+    if start>=deadline or telegram_control_reasons(snap,action):
+        record['result']='cancelled_before_send';store.set('last_trial',record);raise APIError('control_precondition_failed')
+    try:
+        resp=http('https://app-api.niu.com/v5/cmd/creat','POST',{'sn':sn,'type':TRIAL_COMMANDS[action]},headers={'token':api.token,'User-Agent':UA},timeout=15)
+        record['result']='ack_unverified' if type(resp.get('status')) is int and resp['status']==0 else 'uncertain'
+        if resp.get('status') in (20021,'20021'):api.read_after=time.monotonic()+1800;api.persist_auth()
+    except APIError as ex:
+        record['result']='uncertain'
+        if ex.status==429:api.read_after=time.monotonic()+1800;api.persist_auth()
+        elif ex.status in (401,403):api.invalidate()
+    record['http_elapsed_seconds']=round(time.monotonic()-start,3);store.set('last_trial',record)
+    if action!='seat' and record['result']=='ack_unverified':
+        target='yes' if action=='acc-on' else 'no'
+        for _ in range(3):
+            time.sleep(5)
+            try:post=api.snapshot_for(sn,v)
+            except APIError:break
+            m=post['data'];stamp=parse_time(m.get('infoTimestamp'));now=dt.datetime.now(dt.timezone.utc)
+            if stamp and before and stamp>before and 0<=(now-stamp).total_seconds()<=TRIAL_MAX_AGE and boolean(m.get('isConnected'),'yes','no')=='yes' and numeric(m.get('nowSpeed'))==0 and boolean(m.get('isAccOn'),'yes','no')==target:
+                record['result']='cloud_observed';store.set('last_trial',record);break
+    return record
+
 def trial_resolve():
     if not sys.stdin.isatty() or not sys.stdout.isatty():raise APIError('interactive_required')
     with exclusive():
@@ -980,7 +1144,9 @@ def backup(path):
         with tempfile.TemporaryDirectory(prefix='niu-backup-') as tmp:
             src=Path(tmp)/'snapshot.db'
             store=Store(); copy=sqlite3.connect(src)
-            try: store.conn.backup(copy)
+            try:
+                store.conn.backup(copy)
+                with copy:copy.execute("DELETE FROM meta WHERE key='telegram_arm'")
             finally: copy.close();store.close()
             zpath=Path(tmp)/'backup.zip'
             with zipfile.ZipFile(zpath,'w',zipfile.ZIP_DEFLATED) as z:
@@ -1011,7 +1177,7 @@ def restore(path):
             # Host-specific status/notification deduplication must not follow migration.
             conn=sqlite3.connect(stage)
             try:
-                with conn:conn.execute("DELETE FROM meta WHERE key IN ('cloud_health','cloud_last_success','cloud_last_failure','auth_incident','refresh_notice')")
+                with conn:conn.execute("DELETE FROM meta WHERE key IN ('cloud_health','cloud_last_success','cloud_last_failure','auth_incident','refresh_notice','telegram_arm')")
             finally:conn.close()
             atomic_write(DB,stage.read_bytes())
             try:atomic_write(CFG,config)
@@ -1024,6 +1190,7 @@ def main():
     p=argparse.ArgumentParser();sub=p.add_subparsers(dest='command',required=True)
     for name in ('configure','check','run','control-check','trial-resolve','auth-status','authorize','refresh-trial','prepare-compose','telemetry-watch','stale-seat-trial'):sub.add_parser(name)
     sub.add_parser('control-trial').add_argument('action',choices=tuple(TRIAL_COMMANDS))
+    arm=sub.add_parser('control-arm');arm.add_argument('action',choices=tuple(CONTROL_LABELS));arm.add_argument('--owner',type=int)
     for name in ('backup','restore'):sub.add_parser(name).add_argument('file')
     a=p.parse_args()
     try:
@@ -1043,6 +1210,7 @@ def main():
         elif a.command=='control-trial':trial_cli(a.action)
         elif a.command=='trial-resolve':trial_resolve()
         elif a.command=='stale-seat-trial':stale_seat_cli()
+        elif a.command=='control-arm':telegram_arm_cli(a.action,a.owner)
         else:
             with exclusive():
                 c=read_config();store=Store()
