@@ -1,0 +1,48 @@
+# NIU Monitor V0.1.0（只读候选版）
+
+在个人 VPS 上通过 Telegram 查询本人小牛车辆。无需公网入站端口，无需手机安装额外客户端。官方微信负责实时报警；本版不处理报警、不提供远程控车或任何车辆写入指令。
+
+## 安装
+
+需要 Linux、Python 3.10+、Docker 和 Compose v2；加密备份需要 GnuPG。使用普通用户配置，不要以 root 创建配置后再用普通用户运行。通过 BotFather 创建独立 Bot，准备本人数字 Telegram User ID（不是用户名）。不要向机器人或其他人发送小牛密码、Bot Token。
+
+```bash
+git clone https://github.com/sockc/NIU-Monitor.git
+cd NIU-Monitor
+python3 niu.py configure
+python3 niu.py check
+export NIU_UID=$(id -u) NIU_GID=$(id -g)
+docker compose up -d --build
+docker compose logs -f
+```
+
+在私人聊天发送 `/start`、`/status`。群聊与非白名单请求静默忽略。小牛凭据仅保存在本机 `config/config.json`（0600，目录 0700）；不加密的运行配置必须由操作系统权限和磁盘安全保护。Token 仅存于内存。机器人使用 HTTPS 长轮询，不自动删除现有 webhook；应使用独立 Bot，无其他实例或 webhook。
+
+车辆读接口依据已验证的国内服登录与 V5 接口，属非公开正式 API，可随厂家更新而失效。所有读请求受路径白名单限制。车辆状态中的电量解析和单位需要真实 FX 风速数据复核，未识别值标为未知。车辆上报时间为原始值，不能将查询时间当作实时定位。暂不提供 GPS、报警转发、历史轨迹或控制。
+
+## 备份与换服务器
+
+必须先停旧实例，避免同一个 Bot 同时长轮询。以下流程为手动迁移原型，先在测试服务器验收后再用于日常。
+
+旧机：
+```bash
+docker compose stop
+mkdir -m 700 backups
+python3 niu.py backup backups/niu.gpg
+```
+GPG 会要求输入独立备份口令。安全传输 `niu.gpg` 到新机（例如 SCP）；不要把文件或口令发到 Telegram/GitHub。备份包含配置及 SQLite。保留旧机停止状态和备份，直到新机验收。
+
+新机在干净的仓库目录下：
+```bash
+python3 niu.py restore /path/to/niu.gpg
+python3 niu.py check
+export NIU_UID=$(id -u) NIU_GID=$(id -g)
+docker compose up -d --build
+```
+恢复拒绝覆盖非空配置/数据库。Bot Token 与白名单可沿用；小牛可能限制异地 IP 登录。若迁移失败，先停新机再启动旧机。单机文件锁防止在同一数据目录运行多个实例，不能检测跨机器实例。
+
+## 验证
+```bash
+python3 -m unittest discover -s tests -v
+```
+测试使用模拟服务数据，不会访问真实账户或车辆。备份结构往返测试使用模拟 GPG；真实加密需在支持 GPG agent 的 VPS 上执行 `NIU_TEST_GPG=1 python3 -m unittest discover -s tests -v`。容器构建、真实 Telegram 长轮询、小牛账号验证及跨机器迁移仍需 VPS 验收。
