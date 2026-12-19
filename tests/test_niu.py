@@ -195,12 +195,111 @@ class BackupTest(unittest.TestCase):
                     __import__('shutil').copyfile(args[-1],args[args.index('--output')+1]);return
                 return real_run([args[0],'--homedir',str(home),'--batch','--pinentry-mode','loopback','--passphrase-fd','0',*args[1:]],input=b'test-only-password\n',stdout=subprocess.DEVNULL,stderr=None,**kw)
             with patch.object(niu,'CFG',old/'config/config.json'),patch.object(niu,'DATA',old/'data'),patch.object(niu,'DB',old/'data/niu.db'),patch.object(niu.subprocess,'run',gpg):
-                niu.secure_dir(niu.CFG.parent);niu.secure_dir(niu.DATA);niu.atomic_write(niu.CFG,json.dumps(C).encode());s=niu.Store(niu.DB);s.set('offset',55);s.close()
+                niu.secure_dir(niu.CFG.parent);niu.secure_dir(niu.DATA);niu.atomic_write(niu.CFG,json.dumps(C).encode());s=niu.Store(niu.DB);s.set('offset',55);s.set('auth_incident',{'kind':'manual_authorization_required','sent':[42]});s.set('cloud_last_success','2026-01-01');s.close();niu.AuthCache(niu.DATA/'auth-cache.json','test').save('old-token',niu.time.time()+300,0)
                 niu.backup(backup)
                 self.assertEqual(backup.stat().st_mode & 0o777,0o600)
                 if actual_gpg:self.assertNotIn(b'telegram_token',backup.read_bytes())
             with patch.object(niu,'CFG',new/'config/config.json'),patch.object(niu,'DATA',new/'data'),patch.object(niu,'DB',new/'data/niu.db'),patch.object(niu.subprocess,'run',gpg):
-                niu.restore(backup);self.assertEqual(niu.read_config(),C);s=niu.Store(niu.DB);self.assertEqual(s.get('offset'),55);s.close()
+                niu.restore(backup);self.assertEqual(niu.read_config(),C);s=niu.Store(niu.DB);self.assertEqual(s.get('offset'),55);self.assertIsNone(s.get('auth_incident'));self.assertIsNone(s.get('cloud_last_success'));s.close();self.assertFalse((niu.DATA/'auth-cache.json').exists())
                 with self.assertRaises(ValueError):niu.restore(backup)
+
+
+class HealthTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root=Path(self.tmp.name)
+        self.store=niu.Store(self.root/'db');self.addCleanup(self.store.close)
+        self.auth=niu.AuthCache(self.root/'auth.json','cfg')
+        self.auth.save('valid',niu.time.time()+3600,0)
+        self.bot=niu.Bot(C,self.store,self.auth)
+    @patch('niu.http')
+    def test_health_no_cloud(self,http):
+        with patch.object(self.bot,'api') as api:
+            self.bot.handle({'message':{'chat':{'id':42,'type':'private'},'from':{'id':42},'text':'/health'}})
+            self.assertIn('服务状态',api.call_args.args[1]['text'])
+            self.assertIn('尚无本次有效验证',api.call_args.args[1]['text'])
+        http.assert_not_called()
+    @patch('niu.http')
+    def test_probe_only_list_and_interval(self,http):
+        http.return_value={'status':0,'data':{'items':[{'sn_id':'x','isMaster':True}]}}
+        self.bot.heartbeat();self.bot.heartbeat()
+        self.assertEqual(http.call_count,1)
+        self.assertTrue(http.call_args.args[0].endswith('/v5/scooter/list'))
+        self.assertGreater(self.bot.next_probe-niu.time.monotonic(),1798)
+        self.assertIn('最近云端验证成功',self.bot.health())
+        self.assertNotIn('最近云端验证成功',niu.Bot(C,self.store,self.auth).health())
+    @patch('niu.http')
+    def test_expired_notifies_once_across_restart(self,http):
+        self.bot.niu.expires=0
+        with patch.object(self.bot,'api') as api:
+            self.bot.heartbeat();self.bot.heartbeat()
+            self.assertEqual(api.call_count,1)
+            self.assertEqual(api.call_args.args[1]['chat_id'],42)
+            self.assertIn('已暂停',api.call_args.args[1]['text'])
+        self.auth.save(None,0,0)
+        b=niu.Bot(C,self.store,self.auth)
+        with patch.object(b,'api') as api:b.heartbeat();api.assert_not_called()
+        http.assert_not_called()
+    @patch('niu.http')
+    def test_401_pauses_and_notifies_no_login(self,http):
+        http.side_effect=niu.APIError('http_error',401)
+        with patch.object(self.bot,'api') as api:self.bot.heartbeat();self.bot.heartbeat();self.assertEqual(api.call_count,1)
+        self.assertEqual(http.call_count,1);self.assertIsNone(self.auth.load()['token'])
+        with self.assertRaisesRegex(niu.APIError,'manual_authorization_required'):self.bot.snapshot()
+        self.assertEqual(http.call_count,1)
+    @patch('niu.http')
+    def test_429_pause_persists_and_no_query(self,http):
+        http.side_effect=niu.APIError('http_error',429)
+        with patch.object(self.bot,'api') as api:self.bot.heartbeat();self.assertEqual(api.call_count,1)
+        self.assertEqual(http.call_count,1);self.assertEqual(self.auth.load()['token'],'valid')
+        b=niu.Bot(C,self.store,self.auth)
+        with self.assertRaisesRegex(niu.APIError,'cloud_read_paused'):b.snapshot()
+        with patch.object(b,'api') as api:b.heartbeat();api.assert_not_called()
+        self.assertEqual(http.call_count,1)
+        self.assertGreater(b.niu.read_after-niu.time.monotonic(),1798)
+    @patch('niu.http')
+    def test_business_rate_limit(self,http):
+        http.return_value={'status':'20021','message':'hidden'}
+        with self.assertRaisesRegex(niu.APIError,'cloud_read_paused'):self.bot.niu.owner_vehicle()
+        self.assertGreater(self.bot.niu.read_after,niu.time.monotonic())
+    @patch('niu.http')
+    def test_403_restricts(self,http):
+        http.side_effect=niu.APIError('http_error',403)
+        with patch.object(self.bot,'api') as api:self.bot.heartbeat();self.bot.heartbeat();self.assertEqual(api.call_count,1)
+        self.assertEqual(http.call_count,1);self.assertIsNone(self.auth.load()['token'])
+        self.assertEqual(self.bot.auth_problem(),'cloud_access_restricted')
+    @patch('niu.http')
+    def test_transient_failure_backoff(self,http):
+        http.side_effect=niu.APIError('network_or_json_error')
+        self.bot.heartbeat();self.bot.heartbeat()
+        with self.assertRaisesRegex(niu.APIError,'cloud_retry_wait'):self.bot.snapshot()
+        self.assertEqual(http.call_count,1)
+    @patch('niu.http')
+    def test_notification_retry_and_multiple_owners(self,http):
+        b=niu.Bot(dict(C,owner_ids=[42,43]),self.store,self.auth);b.niu.expires=0
+        def send(method,params):
+            if params['chat_id']==42:raise niu.APIError('http_error',403)
+        with patch.object(b,'api',side_effect=send) as api:
+            b.heartbeat();b.heartbeat();self.assertEqual(api.call_count,2)
+            self.assertEqual(self.store.get('auth_incident')['sent'],[43])
+            b.alert_retry[42]=0;api.side_effect=None;b.heartbeat()
+            self.assertEqual(api.call_count,3)
+            self.assertEqual(set(self.store.get('auth_incident')['sent']),{42,43})
+        http.assert_not_called()
+    @patch('niu.http')
+    def test_reauthorize_then_new_incident(self,http):
+        self.bot.niu.expires=0
+        with patch.object(self.bot,'api'):self.bot.heartbeat()
+        http.return_value={'status':0,'data':{'items':[{'sn_id':'x','isMaster':True}]}}
+        restarted=niu.Bot(C,self.store,self.auth)
+        with patch.object(restarted,'api') as api:
+            restarted.heartbeat();api.assert_not_called();self.assertIsNone(self.store.get('auth_incident'))
+            restarted.niu.expires=0;restarted.heartbeat();self.assertEqual(api.call_count,1)
+    @patch('niu.http')
+    def test_cached_snapshot_not_served_after_expiry(self,http):
+        self.bot.cache={'fake':'cached'};self.bot.last_query=niu.time.monotonic();self.bot.niu.expires=0
+        with self.assertRaisesRegex(niu.APIError,'manual_authorization_required'):self.bot.snapshot()
+        self.assertIsNone(self.bot.cache);http.assert_not_called()
 
 if __name__=="__main__":unittest.main()
