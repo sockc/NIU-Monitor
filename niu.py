@@ -27,7 +27,7 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-VERSION = '0.3.0-rc11f'
+VERSION = '0.3.0-rc11g'
 ROOT = Path(os.environ.get('NIU_ROOT', Path(__file__).resolve().parent))
 CFG = ROOT / 'config' / 'config.json'
 DATA = ROOT / 'data'
@@ -702,7 +702,7 @@ class Bot:
             record=telegram_control_once(self.niu,arm,self.store)
             self.cache=None;self.last_query=0
             desc={'cloud_observed':'云端已观测到目标 ACC 状态，仍需现场核对。','ack_unverified':'云端已应答，实际动作仍需现场确认。','uncertain':'结果不明确，不得重发。'}[record['result']]
-            self.control_reply(owner,CONTROL_LABELS[arm['action']]+'：'+desc+'\n请求耗时 '+str(record['http_elapsed_seconds'])+' 秒。'+trial_readback_report(record)+('\n请恢复安全状态后，在 VPS 使用 trial-resolve 清除未决记录。' if record['result']!='cloud_observed' else ''))
+            self.control_reply(owner,CONTROL_LABELS[arm['action']]+'：'+desc+'\n请求耗时 '+str(record['http_elapsed_seconds'])+' 秒。'+trial_command_report(record)+trial_readback_report(record)+('\n请恢复安全状态后，在 VPS 使用 trial-resolve 清除未决记录。' if record['result']!='cloud_observed' else ''))
         except APIError as ex:
             if ex.kind=='control_telegram_delivery_failed':
                 if phase=='select':rearm_control(self.store,arm)
@@ -815,6 +815,48 @@ def watch_telemetry(api, samples=5):
     print(f'观察结束：有效样本 {valid_count}/{samples}；上报时间推进 {advance_count} 次；30秒内样本 {fresh_count} 次。',flush=True)
     print('时间推进仅表示云端收到较新的上报，不能证明查询本身触发了唤醒。未发送控制指令。',flush=True)
 
+# Static APK clues only. These fields are diagnostic; none is a success criterion.
+COMMAND_ID_FIELDS=('cmdId','cmd_id','commandId','command_id')
+COMMAND_STATE_FIELDS=('cmdStatus','cmd_status','cmdState','cmd_state','commandStatus','command_status','commandResult','command_result')
+COMMAND_STATE_WORDS=frozenset(('success','failed','failure','pending','queued','accepted','sent','executing','executed','timeout','cancelled','canceled','unknown','ok','error','done'))
+
+def command_field_type(value):
+    return {dict:'object',list:'array',str:'string',int:'integer',bool:'boolean',float:'number',type(None):'null'}.get(type(value),'other')
+
+def inspect_command_fields(response):
+    """Inspect only fixed paths/keys, never persist identifiers or raw payloads."""
+    if not isinstance(response,dict):return {'data_type':'unknown','fields':[]}
+    data=response.get('data')
+    scopes=[('root',response)]
+    if isinstance(data,dict):scopes.append(('data',data))
+    elif isinstance(data,list):
+        scopes.extend((f'data[{i}]',x) for i,x in enumerate(data[:3]) if isinstance(x,dict))
+    fields=[]
+    for path,obj in scopes:
+        for key in COMMAND_ID_FIELDS+COMMAND_STATE_FIELDS:
+            if key not in obj:continue
+            val=obj[key];item={'path':path,'field':key,'type':command_field_type(val)}
+            if key in COMMAND_STATE_FIELDS:
+                if type(val) is bool or type(val) is int and -99999<=val<=99999:item['value']=val
+                elif isinstance(val,str) and (re.fullmatch(r'-?[0-9]{1,5}',val) or val.lower() in COMMAND_STATE_WORDS):item['value']=val.lower()
+            fields.append(item)
+    return {'data_type':command_field_type(data) if 'data' in response else 'absent','fields':fields}
+
+def trial_command_report(record):
+    diag=record.get('command_diagnostic')
+    if not isinstance(diag,dict):return ''
+    status=record.get('command_status')
+    pieces=[f'云端业务状态：{status if type(status) is int else "未知"}（不代表车辆执行成功）',f'应答 data 类型：{diag["data_type"]}']
+    fields=diag['fields']
+    if not fields:pieces.append('已检查范围未发现已知命令 ID / 状态字段。')
+    else:
+        for f in fields[:12]:
+            value=f.get('value')
+            suffix=(' = '+str(value)) if 'value' in f else '（不显示内容）'
+            pieces.append(f'{f["path"]}.{f["field"]}：{f["type"]}{suffix}')
+        if len(fields)>12:pieces.append(f'其余 {len(fields)-12} 个已识别字段见本地诊断记录。')
+    return '\n'+'\n'.join(pieces)
+
 def observe_trial_acc(api,sn,v,before,record,store):
     """Same bounded read-only observation for both control entry points."""
     target='yes' if record['action']=='acc-on' else 'no'
@@ -874,6 +916,7 @@ def local_trial(api,action,confirmed_sn,store):
         resp=http('https://app-api.niu.com/v5/cmd/creat','POST',{'sn':sn,'type':TRIAL_COMMANDS[action]},headers={'token':api.token,'User-Agent':UA})
         record['command_status']=resp['status'] if type(resp.get('status')) is int else None
         record['result']='ack_unverified' if record['command_status']==0 else 'uncertain'
+        record['command_diagnostic']=inspect_command_fields(resp)
     except APIError as ex:
         record['result']='uncertain';record['command_error']=ex.kind;record['command_http_status']=ex.status
     record['http_elapsed_seconds']=round(time.monotonic()-start,3);store.set('last_trial',record)
@@ -893,6 +936,7 @@ def trial_cli(action):
             result=local_trial(api,action,sn,store);record=store.get('last_trial')
         finally:store.close()
         print('试验结果：',result,'；必须现场检查车辆。HTTP成功不等于动作成功。')
+        print(trial_command_report(record) or '无命令应答诊断。')
         print(trial_readback_report(record) or '无 ACC 回读记录。')
         if result!='cloud_observed':print('不要重复发送。现场核对并恢复车辆安全状态后，才可使用 trial-resolve 清除未决记录。')
 
@@ -1085,6 +1129,7 @@ def telegram_control_once(api,arm,store):
         resp=http('https://app-api.niu.com/v5/cmd/creat','POST',{'sn':sn,'type':TRIAL_COMMANDS[action]},headers={'token':api.token,'User-Agent':UA},timeout=15)
         record['command_status']=resp['status'] if type(resp.get('status')) is int else None
         record['result']='ack_unverified' if record['command_status']==0 else 'uncertain'
+        record['command_diagnostic']=inspect_command_fields(resp)
         if resp.get('status') in (20021,'20021'):api.read_after=time.monotonic()+1800;api.persist_auth()
     except APIError as ex:
         record['result']='uncertain';record['command_error']=ex.kind;record['command_http_status']=ex.status

@@ -169,12 +169,47 @@ class TrialTest(unittest.TestCase):
         self.assertEqual(niu.local_trial(self.api,'acc-on','vehicle0',self.store),'cloud_observed');self.assertEqual(http.call_count,1)
     @patch('niu.http')
     def test_seat_ack_manual_only(self,http):
-        http.return_value={'status':0};self.assertEqual(niu.local_trial(self.api,'seat','vehicle0',self.store),'ack_unverified');self.assertEqual(http.call_count,1)
+        http.return_value={'status':0,'data':{'cmd_id':'PRIVATE_ID','cmd_state':1}}
+        self.assertEqual(niu.local_trial(self.api,'seat','vehicle0',self.store),'ack_unverified');self.assertEqual(http.call_count,1)
+        self.assertEqual(self.state['last_trial']['command_diagnostic']['fields'][1]['value'],1)
+        self.assertNotIn('PRIVATE_ID',str(self.state))
     @patch('niu.http')
     def test_default_cli_closed(self,http):
         with patch.dict(__import__('os').environ,{'NIU_ENABLE_LOCAL_TRIAL':'0'}):
             with self.assertRaisesRegex(niu.APIError,'local_interactive_trial_disabled'):niu.trial_cli('acc-on')
         http.assert_not_called()
+
+class CommandDiagnosticTest(unittest.TestCase):
+    def test_only_allowlisted_paths_and_redacted_values(self):
+        response={'status':0,'cmdId':'SECRET_ID','cmdStatus':0,'token':'SECRET_TOKEN',
+                  'data':{'cmd_id':123456789,'cmd_state':'pending','commandResult':'PRIVATE_STRING',
+                          'cmdState':{'token':'NESTED_SECRET'},'other':{'cmd_status':2},'coordinates':[1,2]}}
+        diag=niu.inspect_command_fields(response)
+        fields={(f['path'],f['field']):f for f in diag['fields']}
+        self.assertEqual(diag['data_type'],'object')
+        self.assertEqual(fields[('root','cmdStatus')]['value'],0)
+        self.assertEqual(fields[('data','cmd_state')]['value'],'pending')
+        for key in [('root','cmdId'),('data','cmd_id'),('data','commandResult'),('data','cmdState')]:
+            self.assertNotIn('value',fields[key])
+        self.assertEqual(len(fields),6)
+        result=str(diag)+niu.trial_command_report({'command_status':0,'command_diagnostic':diag})
+        for secret in ('SECRET_ID','123456789','SECRET_TOKEN','PRIVATE_STRING','NESTED_SECRET','coordinates'):
+            self.assertNotIn(secret,result)
+    def test_empty_and_array_bounded(self):
+        self.assertEqual(niu.inspect_command_fields({'status':0}),{'data_type':'absent','fields':[]})
+        d=niu.inspect_command_fields({'data':[{'cmd_status':i} for i in range(20)]})
+        self.assertEqual(d['data_type'],'array');self.assertEqual(len(d['fields']),3)
+        self.assertEqual([x['value'] for x in d['fields']],[0,1,2])
+    def test_unrecognized_values_never_interpreted(self):
+        for v in ('1234567890','arbitrary-url',{},[],1234567890,None,1.5):
+            d=niu.inspect_command_fields({'cmdState':v})
+            self.assertNotIn('value',d['fields'][0])
+    def test_output_bounded(self):
+        obj={k:'pending' for k in niu.COMMAND_ID_FIELDS+niu.COMMAND_STATE_FIELDS}
+        d=niu.inspect_command_fields(dict(obj,data=[obj,obj,obj]))
+        self.assertEqual(len(d['fields']),48)
+        msg=niu.trial_command_report({'command_status':0,'command_diagnostic':d})
+        self.assertIn('其余 36 个',msg);self.assertLess(len(msg),2000)
 
 class BackupTest(unittest.TestCase):
     def test_backup_restore_structure(self):
@@ -946,6 +981,18 @@ class TelegramControlTest(unittest.TestCase):
         with patch.object(self.bot,'api'):self.bot.handle(self.cb('confirm',arm['nonce']))
         r=self.store.get('last_trial');self.assertEqual(r['result'],'ack_unverified')
         self.assertTrue(all(x['acc']=='no' and x['timestamp_relation']=='same' for x in r['readback']))
+        self.assertEqual(sum('/cmd/creat' in x.args[0] for x in http.call_args_list),1)
+    @patch('niu.time.sleep')
+    @patch('niu.http')
+    def test_command_state_field_does_not_replace_acc_observation(self,http,sleep):
+        arm=self.arm('acc-off',phase='confirm',confirmed_until=niu.time.time()+50)
+        http.side_effect=[self.owner,{'status':0,'data':self.snap(5,1)['data']},
+                          {'status':0,'data':{'cmdId':'PRIVATE_ID','cmdStatus':'success'}}]+[{'status':0,'data':self.snap(1,1)['data']}]*3
+        with patch.object(self.bot,'api') as api:self.bot.handle(self.cb('confirm',arm['nonce']))
+        r=self.store.get('last_trial')
+        self.assertEqual(r['result'],'ack_unverified');self.assertEqual(r['command_diagnostic']['fields'][1]['value'],'success')
+        self.assertIn('data.cmdStatus',api.call_args.args[1]['text'])
+        self.assertNotIn('PRIVATE_ID',str(r)+api.call_args.args[1]['text'])
         self.assertEqual(sum('/cmd/creat' in x.args[0] for x in http.call_args_list),1)
     @patch('niu.http')
     def test_local_arm_creates_only_selected_action_no_write(self,http):
