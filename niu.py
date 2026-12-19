@@ -1,4 +1,4 @@
-"""NIU Monitor 0.3.0-rc5: owner-only, read-only cloud client and Telegram bot."""
+"""NIU Monitor 0.3.0-rc6: owner-only, read-only cloud client and Telegram bot."""
 import argparse
 import contextlib
 import datetime as dt
@@ -22,7 +22,7 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-VERSION = '0.3.0-rc5'
+VERSION = '0.3.0-rc6'
 ROOT = Path(os.environ.get('NIU_ROOT', Path(__file__).resolve().parent))
 CFG = ROOT / 'config' / 'config.json'
 DATA = ROOT / 'data'
@@ -127,8 +127,8 @@ class AuthCache:
             r=json.loads(self.path.read_text())
             return r if isinstance(r,dict) and r.get('binding')==self.binding else {}
         except (ValueError,OSError):return {}
-    def save(self,token,expires_at,not_before,read_after=0):
-        atomic_write(self.path,json.dumps({'binding':self.binding,'token':token,'expires_at':expires_at,'not_before':not_before,'read_after':read_after}).encode())
+    def save(self,token,expires_at,not_before,read_after=0,refresh_token=None,refresh_expires_at=None,expiry_source='legacy',refresh_result='unknown'):
+        atomic_write(self.path,json.dumps({'binding':self.binding,'token':token,'expires_at':expires_at,'not_before':not_before,'read_after':read_after,'refresh_token':refresh_token,'refresh_expires_at':refresh_expires_at,'expiry_source':expiry_source,'refresh_result':refresh_result}).encode())
 
 def local_auth_cache():
     # Bind token to the exact configuration revision; host and container see the same mounted file.
@@ -137,7 +137,7 @@ def local_auth_cache():
 
 def login_error(r):
     msg=' '.join(str(r.get(k,'')) for k in ('message','desc','error','error_description')).lower()
-    if any(x in msg for x in ('频繁','稍后','次数','限流','too many','rate limit','frequent','try later')): kind='login_rate_limited'
+    if any(r.get(k) in (20021,'20021') for k in ('status','code','errorCode')) or any(x in msg for x in ('频繁','稍后','次数','限流','too many','rate limit','frequent','try later')): kind='login_rate_limited'
     elif any(x in msg for x in ('验证码','captcha','verification code','图形验证','短信验证')):kind='login_verification_required'
     elif any(x in msg for x in ('密码错误','账号错误','账号不存在','incorrect password','invalid credentials','invalid_grant')):kind='login_credentials_rejected'
     elif any(x in msg for x in ('风险','风控','risk','blocked','forbidden')):kind='login_risk_restricted'
@@ -145,41 +145,114 @@ def login_error(r):
     codes=[r.get(k) for k in ('status','code','errorCode')]
     return APIError(kind,next((x for x in codes if type(x) is int),None))
 
+# The community NIU adapter uses expires_in (seconds). EVCC documents
+# token_expires_in as Unix seconds. Never treat an unknown field as proof of validity.
+MAX_ACCESS_SECONDS=30*86400
+EXPIRY_SOURCES={'legacy','expires_in','token_expires_in','both','fallback'}
+REFRESH_RESULTS={'unknown','issued','missing','rotated','retained','failed_or_interrupted'}
+
+def positive_int(v):
+    if type(v) is int:return v if v>0 else None
+    if isinstance(v,str) and re.fullmatch(r'[0-9]{1,14}',v):
+        n=int(v);return n if n>0 else None
+    return None
+
+def absolute_expiry(v,wall):
+    n=positive_int(v)
+    # Accept only recognizable epoch seconds, not guessed units or relative durations.
+    if n is not None and 946684800<=n<=wall+3660*86400:return n
+    return None
+
+def access_ttl(data,wall):
+    raw_relative=data.get('expires_in')
+    relative=0 if (type(raw_relative) is int and raw_relative==0 or raw_relative=='0') else positive_int(raw_relative)
+    absolute=absolute_expiry(data.get('token_expires_in'),wall)
+    vals=[]
+    if relative is not None:vals.append(relative)
+    if absolute is not None:vals.append(absolute-wall)
+    if not vals:return 3540,'fallback'
+    source='both' if len(vals)==2 else 'expires_in' if relative is not None else 'token_expires_in'
+    return max(0,min(min(vals)-60,MAX_ACCESS_SECONDS)),source
+
+def token_response(r):
+    try:
+        # A nonzero business status must never be treated as authorization success.
+        if r.get('status') not in (None,0,'0'):raise ValueError()
+        t=r['data']['token']
+        if not isinstance(t,dict) or not isinstance(t.get('access_token'),str) or not t['access_token']:raise ValueError()
+        return t
+    except (KeyError,TypeError,ValueError):raise login_error(r) from None
+
 class Niu:
-    def __init__(self,c,auth_cache=None,allow_login=False):
-        self.allow_login=allow_login; self.c=c; self.token=None; self.expires=0; self.next_login=0; self.read_after=0; self.auth_cache=auth_cache
+    def __init__(self,c,auth_cache=None,allow_login=False,allow_refresh=False):
+        self.allow_login=allow_login; self.allow_refresh=allow_refresh; self.c=c; self.token=None; self.expires=0; self.next_login=0; self.read_after=0; self.auth_cache=auth_cache
+        self.refresh_token=None;self.refresh_expires_at=None;self.expiry_source='legacy';self.refresh_result='unknown'
         if auth_cache:
             saved=auth_cache.load(); wall=time.time(); now=time.monotonic()
             t=saved.get('token'); end=saved.get('expires_at'); cooldown=saved.get('not_before')
-            if isinstance(t,str) and t and type(end) in (int,float) and 0<end-wall<=43201:
+            if isinstance(t,str) and t and type(end) in (int,float) and 0<end-wall<=MAX_ACCESS_SECONDS+1:
                 self.token=t;self.expires=now+end-wall
             if type(cooldown) in (int,float) and 0<cooldown-wall<=301:self.next_login=now+cooldown-wall
+            rt=saved.get('refresh_token');rexp=saved.get('refresh_expires_at')
+            if isinstance(rt,str) and rt:
+                self.refresh_token=rt
+                self.refresh_expires_at=rexp if type(rexp) in (int,float) and math.isfinite(rexp) else None
+            source=saved.get('expiry_source');result=saved.get('refresh_result')
+            if isinstance(source,str) and source in EXPIRY_SOURCES:self.expiry_source=source
+            if isinstance(result,str) and result in REFRESH_RESULTS:self.refresh_result=result
             read_after=saved.get('read_after')
             if type(read_after) in (int,float) and 0<read_after-wall<=1801:self.read_after=now+read_after-wall
     def persist_auth(self):
         if self.auth_cache:
             now=time.monotonic();wall=time.time()
-            self.auth_cache.save(self.token,wall+max(0,self.expires-now),wall+max(0,self.next_login-now),wall+max(0,self.read_after-now))
+            self.auth_cache.save(self.token,wall+max(0,self.expires-now),wall+max(0,self.next_login-now),wall+max(0,self.read_after-now),self.refresh_token,self.refresh_expires_at,self.expiry_source,self.refresh_result)
     def invalidate(self):
-        self.token=None;self.expires=0;self.persist_auth()
+        self.token=None;self.expires=0;self.refresh_token=None;self.refresh_expires_at=None;self.refresh_result='missing';self.persist_auth()
+    def refresh_available(self):
+        return bool(self.refresh_token and (self.refresh_expires_at is None or self.refresh_expires_at>time.time()))
+    def store_token(self,t,previous=None,previous_expiry=None):
+        wall=time.time();ttl,self.expiry_source=access_ttl(t,wall)
+        self.token=t['access_token'] if ttl>0 else None;self.expires=time.monotonic()+ttl
+        fresh=t.get('refresh_token');fresh=fresh if isinstance(fresh,str) and fresh else None
+        self.refresh_token=fresh or (previous if 'refresh_token' not in t else None)
+        self.refresh_expires_at=absolute_expiry(t.get('refresh_token_expires_in'),wall)
+        if self.refresh_expires_at is None and self.refresh_token and self.refresh_token==previous:self.refresh_expires_at=previous_expiry
+        self.refresh_result=('rotated' if fresh and fresh!=previous else 'retained' if self.refresh_token else 'missing') if previous else ('issued' if fresh else 'missing')
+        self.persist_auth()
     def login(self):
         if not self.allow_login:raise APIError('manual_authorization_required')
         now=time.monotonic()
         if now < self.next_login or now < self.read_after: raise APIError('login_cooldown')
-        self.token=None;self.expires=0;self.next_login=now+60;self.persist_auth()
+        self.token=None;self.expires=0;self.refresh_token=None;self.refresh_expires_at=None;self.refresh_result='unknown';self.next_login=now+60;self.persist_auth()
         try:
             r=http('https://account.niu.com/v3/api/oauth2/token','POST',{'account':self.c['account'],'password':hashlib.md5(self.c['password'].encode()).hexdigest(),'grant_type':'password','scope':'base','app_id':'niu_ktdrr960'},form=True)
+            t=token_response(r)
         except APIError as ex:
-            self.next_login=time.monotonic()+(300 if ex.status in (403,429) else 60);self.persist_auth();raise
+            self.next_login=time.monotonic()+(60 if ex.kind=='network_or_json_error' else 300)
+            if ex.status in (429,20021) or ex.kind=='login_rate_limited':self.read_after=time.monotonic()+1800
+            self.persist_auth();raise
+        self.store_token(t)
+        if not self.token:raise APIError('access_lifetime_unusable')
+    def refresh_once(self):
+        # Only the interactive CLI enables this. Never call from query or Bot.
+        if not self.allow_refresh:raise APIError('manual_refresh_required')
+        self.allow_refresh=False
+        now=time.monotonic()
+        if now<self.next_login or now<self.read_after:raise APIError('login_cooldown')
+        if not self.refresh_available():raise APIError('refresh_token_unavailable')
+        old=self.refresh_token;old_expiry=self.refresh_expires_at
+        # A timeout/crash may have rotated the credential. Consume local copy before sending.
+        # Fail closed without automatically reusing the refresh token or password.
+        self.token=None;self.expires=0;self.refresh_token=None;self.refresh_expires_at=None
+        self.refresh_result='failed_or_interrupted';self.next_login=now+300;self.persist_auth()
         try:
-            t=r['data']['token']; token=t['access_token']
-            if not isinstance(token,str) or not token: raise ValueError()
-        except (KeyError,TypeError,ValueError):
-            self.next_login=time.monotonic()+300;self.persist_auth();raise login_error(r) from None
-        self.token=token
-        try: ttl=max(1,min(int(t.get('expires_in',3600))-60,43200))
-        except (ValueError,TypeError): ttl=3540
-        self.expires=time.monotonic()+ttl;self.persist_auth()
+            r=http('https://account.niu.com/v3/api/oauth2/token','POST',{'app_id':'niu_ktdrr960','grant_type':'refresh_token','refresh_token':old},form=True)
+            t=token_response(r)
+        except APIError as ex:
+            if ex.status in (429,20021) or ex.kind=='login_rate_limited':self.read_after=time.monotonic()+1800
+            self.persist_auth();raise
+        self.store_token(t,old,old_expiry)
+        if not self.token:raise APIError('access_lifetime_unusable')
     def query(self,path,params=None):
         if path not in ('/v5/scooter/list','/v5/scooter/motor_data/index_info'):
             raise APIError('endpoint_not_allowed')
@@ -351,7 +424,7 @@ def allowed(msg, owners):
 PROBE_INTERVAL=1800
 FAILURE_RETRY=300
 AUTH_ALERTS={
-    'manual_authorization_required':'Token 未授权、过期或已被云端拒绝。小牛请求已暂停；请先检查官方 App，必要时在 VPS 手动授权。',
+    'manual_authorization_required':'Token 未授权、过期或已被云端拒绝。小牛请求已暂停；请先检查官方 App，再在 VPS 查看授权状态；如有续期凭据可手动试验，否则仅在账号正常时授权。',
     'cloud_access_restricted':'小牛云端拒绝访问，已暂停请求。请检查官方 App 或联系官方客服，不要反复授权。',
     'cloud_read_paused':'小牛云端限流，已暂停读取30分钟；不自动密码登录。',
 }
@@ -440,6 +513,8 @@ class Bot:
         return '\n'.join(['NIU Monitor '+VERSION+' · 服务状态',
             'Telegram：运行中','小牛：'+current,
             'Token 本地剩余：'+str(ttl//60)+' 分 '+str(ttl%60)+' 秒',
+            '有效期来源：'+expiry_label(self.niu.expiry_source),
+            '续期凭据：'+('已保存（仅手动试验）' if self.niu.refresh_available() else '不可用'),
             '请求暂停剩余：'+str(math.ceil(max(0,self.niu.read_after-now,self.retry_after-now)))+' 秒',
             '最近云端成功：'+local_time(self.store.get('cloud_last_success'))+'（北京时间）',
             '云端检查：低频只读；自动密码登录关闭',
@@ -600,12 +675,25 @@ def trial_resolve():
             record['result']='manually_resolved';store.set('last_trial',record)
         finally:store.close()
 
+def expiry_label(source):
+    return {'legacy':'旧缓存（来源未知）','expires_in':'服务端 expires_in','token_expires_in':'服务端 token_expires_in','both':'服务端两字段取较早时间','fallback':'未识别有效期，保守使用约1小时'}.get(source,'未知')
+
+def print_auth_meta(api):
+    now=time.monotonic()
+    print('Token 本地剩余：',math.ceil(max(0,api.expires-now)) if api.token else 0,'秒')
+    print('有效期来源：'+expiry_label(api.expiry_source))
+    print('续期凭据：'+('已保存（不显示内容）' if api.refresh_available() else '不可用'))
+    print('续期有效期：'+(local_time(api.refresh_expires_at)+'（北京时间，按绝对时间解析）' if api.refresh_expires_at else '未知'))
+    print('续期字段结果：'+api.refresh_result)
+    print('自动续期：关闭，仅支持人工单次试验')
+
 def auth_status():
     with exclusive():
         api=Niu(read_config(),local_auth_cache())
         now=time.monotonic()
         print('小牛登录状态（本地检查，不访问小牛服务器）')
         print('Token：'+('本地有效期内，未验证服务器' if api.token and api.expires>now else '未授权或已过期'))
+        print_auth_meta(api)
         print('冷却剩余：',max(0,math.ceil(api.next_login-now)),'秒')
         print('读取暂停剩余：',max(0,math.ceil(api.read_after-now)),'秒')
         print('自动密码登录：关闭；需官方 App 恢复后手动授权')
@@ -618,10 +706,26 @@ def authorize():
         if api.token and api.expires>now:
             print('已有有效期内缓存 Token，不重复登录。可使用 check 核对。');return
         if api.next_login>now or api.read_after>now:raise APIError('login_cooldown')
+        if api.refresh_available():
+            print('已有可尝试的续期凭据，暂不重复密码登录。请先核对官方 App。');return
         print('仅当官方小牛 App 已能正常登录并且账号风控已解除时继续。此操作可能影响官方 App 会话。')
         confirm_keyword('AUTHORIZE')
         api.login();api.allow_login=False
         print('授权成功，Token 已保存。请检查官方 App 是否仍能正常使用。不会自动重复登录。')
+        print_auth_meta(api)
+
+def refresh_trial():
+    if not sys.stdin.isatty() or not sys.stdout.isatty():raise APIError('interactive_required')
+    with exclusive():
+        api=Niu(read_config(),local_auth_cache(),allow_refresh=True)
+        if not api.refresh_available():raise APIError('refresh_token_unavailable')
+        if time.monotonic()<max(api.next_login,api.read_after):raise APIError('login_cooldown')
+        print_auth_meta(api)
+        print('确认官方 App 正常且没有账号限制。续期可能影响官方 App 会话；单次请求，不重试，不回退密码登录。失败或中断后暂停使用该凭据。')
+        confirm_keyword('REFRESH')
+        api.refresh_once()
+        print('续期响应已通过本地检查并保存；请先检查官方 App 是否仍正常，再用 check 验证云端。')
+        print_auth_meta(api)
 
 def configure():
     secure_dir(CFG.parent)
@@ -682,7 +786,7 @@ def main():
     os.umask(0o077)
     logging.basicConfig(level=logging.INFO,format='%(asctime)s %(levelname)s %(message)s')
     p=argparse.ArgumentParser();sub=p.add_subparsers(dest='command',required=True)
-    for name in ('configure','check','run','control-check','trial-resolve','auth-status','authorize'):sub.add_parser(name)
+    for name in ('configure','check','run','control-check','trial-resolve','auth-status','authorize','refresh-trial'):sub.add_parser(name)
     sub.add_parser('control-trial').add_argument('action',choices=tuple(TRIAL_COMMANDS))
     for name in ('backup','restore'):sub.add_parser(name).add_argument('file')
     a=p.parse_args()
@@ -696,6 +800,7 @@ def main():
             with exclusive():print(control_report(Niu(read_config(),local_auth_cache()).snapshot()))
         elif a.command=='auth-status':auth_status()
         elif a.command=='authorize':authorize()
+        elif a.command=='refresh-trial':refresh_trial()
         elif a.command=='control-trial':trial_cli(a.action)
         elif a.command=='trial-resolve':trial_resolve()
         else:

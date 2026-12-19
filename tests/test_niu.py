@@ -195,7 +195,7 @@ class BackupTest(unittest.TestCase):
                     __import__('shutil').copyfile(args[-1],args[args.index('--output')+1]);return
                 return real_run([args[0],'--homedir',str(home),'--batch','--pinentry-mode','loopback','--passphrase-fd','0',*args[1:]],input=b'test-only-password\n',stdout=subprocess.DEVNULL,stderr=None,**kw)
             with patch.object(niu,'CFG',old/'config/config.json'),patch.object(niu,'DATA',old/'data'),patch.object(niu,'DB',old/'data/niu.db'),patch.object(niu.subprocess,'run',gpg):
-                niu.secure_dir(niu.CFG.parent);niu.secure_dir(niu.DATA);niu.atomic_write(niu.CFG,json.dumps(C).encode());s=niu.Store(niu.DB);s.set('offset',55);s.set('auth_incident',{'kind':'manual_authorization_required','sent':[42]});s.set('cloud_last_success','2026-01-01');s.close();niu.AuthCache(niu.DATA/'auth-cache.json','test').save('old-token',niu.time.time()+300,0)
+                niu.secure_dir(niu.CFG.parent);niu.secure_dir(niu.DATA);niu.atomic_write(niu.CFG,json.dumps(C).encode());s=niu.Store(niu.DB);s.set('offset',55);s.set('auth_incident',{'kind':'manual_authorization_required','sent':[42]});s.set('cloud_last_success','2026-01-01');s.close();niu.AuthCache(niu.DATA/'auth-cache.json','test').save('old-token',niu.time.time()+300,0,refresh_token='refresh-secret',refresh_expires_at=niu.time.time()+3600)
                 niu.backup(backup)
                 self.assertEqual(backup.stat().st_mode & 0o777,0o600)
                 if actual_gpg:self.assertNotIn(b'telegram_token',backup.read_bytes())
@@ -301,5 +301,103 @@ class HealthTest(unittest.TestCase):
         self.bot.cache={'fake':'cached'};self.bot.last_query=niu.time.monotonic();self.bot.niu.expires=0
         with self.assertRaisesRegex(niu.APIError,'manual_authorization_required'):self.bot.snapshot()
         self.assertIsNone(self.bot.cache);http.assert_not_called()
+
+
+
+class RefreshTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup)
+        self.cache=niu.AuthCache(Path(self.tmp.name)/'auth.json','cfg')
+        self.wall=niu.time.time()
+    def saved(self,**kwargs):
+        self.cache.save('access-old',self.wall+3600,0,**kwargs)
+    def test_expiry_sources(self):
+        for data,ttl,source in [
+            ({},3540,'fallback'),
+            ({'expires_in':3600},3540,'expires_in'),
+            ({'expires_in':'7200'},7140,'expires_in'),
+            ({'token_expires_in':int(self.wall)+86400},86340-int(self.wall%1>0),'token_expires_in'),
+            ({'expires_in':0},0,'expires_in'),
+            ({'token_expires_in':int(self.wall)-1},0,'token_expires_in'),
+            ({'expires_in':3600,'token_expires_in':int(self.wall)+7200},3540,'both')]:
+            value,kind=niu.access_ttl(data,self.wall);self.assertAlmostEqual(value,ttl,delta=1);self.assertEqual(kind,source)
+    @patch('niu.http')
+    def test_login_saves_credentials_and_fields(self,http):
+        http.return_value={'status':0,'data':{'token':{'access_token':'a','refresh_token':'r','token_expires_in':int(self.wall)+86400,'refresh_token_expires_in':int(self.wall)+864000}}}
+        a=niu.Niu(C,self.cache,allow_login=True);a.login()
+        b=niu.Niu(C,self.cache)
+        self.assertEqual(b.token,'a');self.assertEqual(b.refresh_token,'r')
+        self.assertGreater(b.expires-niu.time.monotonic(),86000)
+        self.assertEqual(b.expiry_source,'token_expires_in');self.assertTrue(b.refresh_available())
+        self.assertEqual(self.cache.path.stat().st_mode & 0o777,0o600)
+    @patch('niu.http')
+    def test_manual_refresh_rotates_without_password(self,http):
+        self.saved(refresh_token='old-refresh',refresh_expires_at=self.wall+86400)
+        a=niu.Niu(C,self.cache,allow_refresh=True)
+        def response(*args,**kw):
+            self.assertIsNone(self.cache.load()['refresh_token'])
+            self.assertIsNone(self.cache.load()['token'])
+            self.assertEqual(self.cache.load()['refresh_result'],'failed_or_interrupted')
+            self.assertEqual(args[2],{'app_id':'niu_ktdrr960','grant_type':'refresh_token','refresh_token':'old-refresh'})
+            return {'status':0,'data':{'token':{'access_token':'new','refresh_token':'new-refresh','expires_in':7200}}}
+        http.side_effect=response;a.refresh_once()
+        self.assertEqual(self.cache.load()['token'],'new');self.assertEqual(self.cache.load()['refresh_token'],'new-refresh');self.assertEqual(a.refresh_result,'rotated')
+        self.assertIsNone(a.refresh_expires_at)
+        with self.assertRaisesRegex(niu.APIError,'manual_refresh_required'):a.refresh_once()
+        self.assertEqual(http.call_count,1)
+    @patch('niu.http')
+    def test_omitted_refresh_token_keeps_old_after_success(self,http):
+        exp=int(self.wall)+86400
+        self.saved(refresh_token='old-refresh',refresh_expires_at=exp)
+        http.return_value={'data':{'token':{'access_token':'new','expires_in':3600}}}
+        a=niu.Niu(C,self.cache,allow_refresh=True);a.refresh_once();self.assertEqual(a.refresh_token,'old-refresh');self.assertEqual(a.refresh_expires_at,exp);self.assertEqual(a.refresh_result,'retained')
+    @patch('niu.http')
+    def test_explicit_empty_refresh_not_retained(self,http):
+        self.saved(refresh_token='old-refresh')
+        http.return_value={'data':{'token':{'access_token':'new','refresh_token':'','expires_in':3600}}}
+        a=niu.Niu(C,self.cache,allow_refresh=True);a.refresh_once();self.assertFalse(a.refresh_available());self.assertEqual(a.refresh_result,'missing')
+    @patch('niu.http')
+    def test_no_automatic_refresh_or_password_on_expiry(self,http):
+        self.cache.save('old',self.wall-1,0,refresh_token='old-refresh')
+        a=niu.Niu(C,self.cache);self.assertTrue(a.refresh_available())
+        with self.assertRaisesRegex(niu.APIError,'manual_authorization_required'):a.query('/v5/scooter/list')
+        with self.assertRaisesRegex(niu.APIError,'manual_refresh_required'):a.refresh_once()
+        http.assert_not_called()
+    @patch('niu.http')
+    def test_expired_refresh_preflight(self,http):
+        self.saved(refresh_token='old-refresh',refresh_expires_at=self.wall-1)
+        with self.assertRaisesRegex(niu.APIError,'refresh_token_unavailable'):niu.Niu(C,self.cache,allow_refresh=True).refresh_once()
+        http.assert_not_called()
+    @patch('niu.http')
+    def test_rate_limit_failure_does_not_replay(self,http):
+        self.saved(refresh_token='old-refresh')
+        http.return_value={'status':20021,'message':'sensitive text'}
+        with self.assertRaisesRegex(niu.APIError,'login_rate_limited'):niu.Niu(C,self.cache,allow_refresh=True).refresh_once()
+        a=niu.Niu(C,self.cache,allow_refresh=True)
+        self.assertFalse(a.refresh_available());self.assertIsNone(a.token);self.assertGreater(a.read_after-niu.time.monotonic(),1798)
+        with self.assertRaisesRegex(niu.APIError,'login_cooldown'):a.refresh_once()
+        self.assertEqual(http.call_count,1)
+    @patch('niu.http')
+    def test_timeout_and_interrupted_refresh_fail_closed(self,http):
+        self.saved(refresh_token='old-refresh')
+        http.side_effect=niu.APIError('network_or_json_error')
+        with self.assertRaisesRegex(niu.APIError,'network_or_json_error'):niu.Niu(C,self.cache,allow_refresh=True).refresh_once()
+        result=self.cache.load();self.assertIsNone(result['token']);self.assertIsNone(result['refresh_token']);self.assertEqual(result['refresh_result'],'failed_or_interrupted')
+        self.assertEqual(http.call_count,1)
+    @patch('niu.http')
+    def test_server_rejection_clears_refresh(self,http):
+        self.saved(refresh_token='old-refresh')
+        http.side_effect=niu.APIError('http_error',401)
+        with self.assertRaisesRegex(niu.APIError,'manual_authorization_required'):niu.Niu(C,self.cache).query('/v5/scooter/list')
+        self.assertIsNone(self.cache.load()['refresh_token']);self.assertEqual(http.call_count,1)
+    @patch('niu.http')
+    def test_rc5_cache_still_valid_and_metadata_redacted(self,http):
+        import io, contextlib, json
+        self.cache.path.write_text(json.dumps({'binding':'cfg','token':'secret-access','expires_at':self.wall+100,'not_before':0,'read_after':0}));self.cache.path.chmod(0o600)
+        a=niu.Niu(C,self.cache);self.assertEqual(a.token,'secret-access');self.assertEqual(a.expiry_source,'legacy')
+        buf=io.StringIO()
+        with contextlib.redirect_stdout(buf):niu.print_auth_meta(a)
+        self.assertNotIn('secret-access',buf.getvalue());self.assertIn('来源未知',buf.getvalue())
+        http.assert_not_called()
 
 if __name__=="__main__":unittest.main()

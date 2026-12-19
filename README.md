@@ -1,4 +1,4 @@
-# NIU Monitor V0.3.0-RC5（只读 Bot + 本地试验候选版）
+# NIU Monitor V0.3.0-RC6（只读 Bot + 本地试验候选版）
 
 在个人 VPS 上通过 Telegram 查询本人小牛车辆。无需公网入站端口，无需手机安装额外客户端。官方微信负责实时报警；Bot 不处理报警且仍然只读。RC1 增加默认关闭、仅 VPS 交互终端可启用的单次实车试验；未验证的动作不会出现在 Telegram。
 
@@ -105,3 +105,16 @@ docker compose up -d --build
 - 状态变化时仅发送给配置中授权的 Telegram 私聊用户。已成功记录的同类事件不会在重启后反复推送；通知失败会间隔至少 5 分钟再试，网络超时或发送后进程崩溃可能有重复。用户需先与 Bot 私聊启动会话才能收到主动通知。
 - 不需要删除缓存或重新授权来升级；如果 Token 确实无效，先确认官方 App 正常，再用 `authorize`，不得反复登录。官方微信实时防盗报警保持原有渠道。
 - RC5 未开放 Telegram 控车；本地控制试验前置条件与默认关闭设定保持不变。
+
+## RC6 单次续期协议验证（自动续期仍关闭）
+
+协议线索：第三方 [scythk/home-assistant-niu-component 的 api.py](https://github.com/scythk/home-assistant-niu-component/blob/master/custom_components/niu/api.py) 实现了同一国内账号端点的 refresh_token grant；[evcc 的 Token 类型](https://github.com/evcc-io/evcc/blob/master/vehicle/niu/types.go) 将 token_expires_in 作为 Unix 秒解析（国际服参考）。这些不是小牛官方开放 API 文档，国内 FX 风速账号的真实字段、续期支持和会话共存仍需验收。
+
+- RC5 的缓存兼容，继续使用其原本的本地有效期。旧版未保留 refresh_token，因此不能由旧 access token 推导续期凭据。
+- 新的合法授权响应若返回 refresh_token，保存在原 0600 授权缓存内，不打印内容，不加入 Git 或迁移备份。备份新服务器仍需独立授权。
+- 有效期优先解析 expires_in（秒）和可识别的 token_expires_in（Unix 秒）；都有则取较早时间，预留 60 秒，本地最多保留 30 天。未识别则维持旧版约 1 小时保守估算，不代表服务端真实期限。refresh_token_expires_in 仅接受可识别的绝对 Unix 秒，否则显示未知。
+- 升级后可正常运行原 Token，不要为了获取新字段主动退出或重复登录。先观察 RC5/RC6 的过期通知。
+- 本地 Token 到期后，暂停 Bot，在官方 App 正常且没有风控时单次 authorize。只查看 auth-status 输出的字段状态与剩余秒数；切勿打印原始授权响应或缓存文件。
+- 若有续期凭据、冷却结束、官方 App 正常且没有账号限制，停止 Bot 后执行 `python3 niu.py refresh-trial`，现场输入英文 `REFRESH`。一次请求，不重发，不提交密码。授权或续期仍可能使官方 App 会话失效。
+- 续期发送前清除旧本地凭据并写入未决状态；失败或中断时不自动回退、不自动重放。限流暂停至少 30 分钟，这不是厂商承诺的限制时间。成功后保存新的 access token；如响应省略 refresh_token 则按社区实现保留原凭据，如明确为空则不保留。真实有效性仍需核查。
+- 先检查官方 App 是否正常，再执行 `python3 niu.py check` 确认云端读取，二者通过才启动 Bot。RC6 不自动续期，也不开放任何 Telegram 控车。
