@@ -56,7 +56,7 @@ class TelegramMenuTest(unittest.TestCase):
     def test_start_panel(self):
         with patch.object(self.bot,'snapshot',return_value=self.snap),patch.object(self.bot,'api') as api:
             self.bot.handle(self.msg());method,params=api.call_args.args
-            self.assertEqual(method,'sendMessage');self.assertEqual(params['chat_id'],42);self.assertEqual(params['reply_markup'],niu.MENU);self.assertIn('49%',params['text']);self.assertIn('0.2.0',params['text'])
+            self.assertEqual(method,'sendMessage');self.assertEqual(params['chat_id'],42);self.assertEqual(params['reply_markup'],niu.MENU);self.assertIn('49%',params['text']);self.assertIn(niu.VERSION,params['text'])
     def test_callback_ack_and_edit(self):
         with patch.object(self.bot,'snapshot',return_value=self.snap),patch.object(self.bot,'api') as api:
             self.bot.handle(self.cb('battery'));self.assertEqual([x.args[0] for x in api.call_args_list],['answerCallbackQuery','editMessageText']);self.assertIn('电池详情',api.call_args.args[1]['text'])
@@ -79,6 +79,56 @@ class TelegramMenuTest(unittest.TestCase):
             s=dict(self.snap,data=dict(self.snap['data'],gpsTimestamp=ts));self.assertIsNone(niu.location_info(s))
     def test_readonly_path_gate_unchanged(self):
         self.assertNotIn('unlock',niu.ACTIONS); self.assertNotIn('lock',niu.ACTIONS)
+
+class TrialTest(unittest.TestCase):
+    def setUp(self):
+        import datetime as dt
+        self.now=dt.datetime.now(dt.timezone.utc)
+        self.base={'data':{'infoTimestamp':int((self.now.timestamp()-5)*1000),'nowSpeed':0,'isConnected':True,'isCharging':False,'isAccOn':False},'queried_at':self.now.isoformat()}
+        self.api=__import__('unittest').mock.Mock();self.api.owner_vehicle.return_value=('vehicle0',{});self.api.snapshot_for.return_value=self.base;self.api.token='test';self.api.expires=niu.time.monotonic()+300
+        self.store=__import__('unittest').mock.Mock();self.state={};self.store.get.side_effect=lambda k:self.state.get(k);self.store.set.side_effect=lambda k,v:self.state.update({k:dict(v)})
+    def test_preflight(self):
+        self.assertEqual(niu.control_reasons(self.base,'acc-on',self.now),[])
+        self.assertTrue(niu.control_reasons(self.base,'acc-off',self.now))
+        for field,value in [('infoTimestamp',0),('nowSpeed',20),('nowSpeed',None),('isConnected',False),('isCharging',True),('isAccOn',None)]:
+            s=dict(self.base,data=dict(self.base['data'],**{field:value}));self.assertTrue(niu.control_reasons(s,'acc-on',self.now))
+    @patch('niu.http')
+    def test_wrong_identity_no_write(self,http):
+        with self.assertRaisesRegex(niu.APIError,'vehicle_changed'):niu.local_trial(self.api,'acc-on','wrong',self.store)
+        http.assert_not_called()
+    @patch('niu.http')
+    def test_pending_blocks_replay(self,http):
+        self.state['last_trial']={'result':'pending'}
+        with self.assertRaisesRegex(niu.APIError,'previous_trial_unresolved'):niu.local_trial(self.api,'acc-on','vehicle0',self.store)
+        http.assert_not_called()
+    @patch('niu.http')
+    def test_speed_rejects_write(self,http):
+        self.api.snapshot_for.return_value=dict(self.base,data=dict(self.base['data'],nowSpeed=1))
+        with self.assertRaisesRegex(niu.APIError,'control_precondition_failed'):niu.local_trial(self.api,'acc-on','vehicle0',self.store)
+        http.assert_not_called()
+    @patch('niu.http')
+    def test_timeout_once(self,http):
+        http.side_effect=niu.APIError('network_or_json_error')
+        self.assertEqual(niu.local_trial(self.api,'acc-on','vehicle0',self.store),'uncertain');self.assertEqual(http.call_count,1)
+        with self.assertRaisesRegex(niu.APIError,'previous_trial_unresolved'):niu.local_trial(self.api,'acc-on','vehicle0',self.store)
+        self.assertEqual(http.call_count,1)
+    @patch('niu.time.sleep')
+    @patch('niu.http')
+    def test_ack_requires_newer_observation(self,http,sleep):
+        http.return_value={'status':0};self.assertEqual(niu.local_trial(self.api,'acc-on','vehicle0',self.store),'ack_unverified');self.assertEqual(http.call_count,1);self.assertEqual(sleep.call_count,3)
+    @patch('niu.time.sleep')
+    @patch('niu.http')
+    def test_cloud_observation(self,http,sleep):
+        http.return_value={'status':0};post=dict(self.base,data=dict(self.base['data'],infoTimestamp=int((self.now.timestamp()-1)*1000),isAccOn=True));self.api.snapshot_for.side_effect=[self.base,post]
+        self.assertEqual(niu.local_trial(self.api,'acc-on','vehicle0',self.store),'cloud_observed');self.assertEqual(http.call_count,1)
+    @patch('niu.http')
+    def test_seat_ack_manual_only(self,http):
+        http.return_value={'status':0};self.assertEqual(niu.local_trial(self.api,'seat','vehicle0',self.store),'ack_unverified');self.assertEqual(http.call_count,1)
+    @patch('niu.http')
+    def test_default_cli_closed(self,http):
+        with patch.dict(__import__('os').environ,{'NIU_ENABLE_LOCAL_TRIAL':'0'}):
+            with self.assertRaisesRegex(niu.APIError,'local_interactive_trial_disabled'):niu.trial_cli('acc-on')
+        http.assert_not_called()
 
 class BackupTest(unittest.TestCase):
     def test_backup_restore_structure(self):

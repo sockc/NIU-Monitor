@@ -1,4 +1,4 @@
-"""NIU Monitor 0.2.0: owner-only, read-only cloud client and Telegram bot."""
+"""NIU Monitor 0.3.0-rc1: owner-only, read-only cloud client and Telegram bot."""
 import argparse
 import contextlib
 import datetime as dt
@@ -13,6 +13,7 @@ import re
 import signal
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.error
@@ -21,7 +22,7 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-VERSION = '0.2.0'
+VERSION = '0.3.0-rc1'
 ROOT = Path(os.environ.get('NIU_ROOT', Path(__file__).resolve().parent))
 CFG = ROOT / 'config' / 'config.json'
 DATA = ROOT / 'data'
@@ -152,15 +153,20 @@ class Niu:
                 if not attempt and (ex.status==401 or ex.kind=='auth_expired'):
                     self.token=None; self.login(); continue
                 raise
-    def snapshot(self):
+    def owner_vehicle(self):
         items=self.query('/v5/scooter/list').get('items')
         if not isinstance(items,list) or self.c['vehicle_index']>=len(items): raise APIError('vehicle_missing')
         v=items[self.c['vehicle_index']]
         if not isinstance(v,dict) or v.get('isMaster') is not True: raise APIError('owner_required')
         sn=v.get('sn_id') or v.get('sn')
         if not isinstance(sn,str) or not sn: raise APIError('vehicle_missing')
+        return sn,v
+    def snapshot_for(self,sn,v):
         m=self.query('/v5/scooter/motor_data/index_info',{'sn':sn})
         return {'model':v.get('sku_name'), 'name':v.get('scooter_name'),'expire_time':v.get('expire_time'),'data':m,'queried_at':dt.datetime.now(dt.timezone.utc).isoformat()}
+    def snapshot(self):
+        sn,v=self.owner_vehicle()
+        return self.snapshot_for(sn,v)
 
 def numeric(v):
     if type(v) in (int,float) and math.isfinite(v): return v
@@ -360,6 +366,96 @@ class Bot:
                 LOG.warning('服务请求失败：%s (%s)，稍后重试',ex.kind,ex.status or '-')
                 time.sleep(delay); delay=min(60,delay*2)
 
+# Experimental local-only trial. Never registered as a Telegram action.
+# Protocol reference: scythk/home-assistant-niu-component, custom_components/niu/api.py.
+# API 0/HTTP 200 is acknowledgment, not proof of physical actuation.
+TRIAL_COMMANDS={'acc-on':'acc_on','acc-off':'acc_off','seat':'cushion_lock_on'}
+TRIAL_MAX_AGE=30
+TRIAL_PHRASE='我在车旁，车辆静止，确认单次试验'
+
+def control_reasons(s,action=None,now=None):
+    m=s['data']; stamp=parse_time(m.get('infoTimestamp')); now=now or dt.datetime.now(dt.timezone.utc)
+    reasons=[]
+    if not stamp or not 0<=(now-stamp).total_seconds()<=TRIAL_MAX_AGE:reasons.append('上报时间超过30秒或无有效时间')
+    if boolean(m.get('isConnected'),'yes','no')!='yes':reasons.append('车辆在线未确认')
+    if numeric(m.get('nowSpeed'))!=0:reasons.append('车辆静止未确认')
+    if boolean(m.get('isCharging'),'yes','no')!='no':reasons.append('未确认停止充电')
+    power=boolean(m.get('isAccOn'),'yes','no')
+    if power=='未知':reasons.append('ACC状态未知')
+    if action=='acc-on' and power!='no':reasons.append('开机试验要求当前未通电')
+    if action=='acc-off' and power!='yes':reasons.append('关机试验要求当前已通电且静止')
+    if action=='seat' and power!='no':reasons.append('座桶试验要求车辆未通电')
+    return reasons
+
+def control_report(s):
+    m=s['data']; lines=['V0.3 RC1 控车前置检查（只读）','车辆：'+text_value(s.get('model')),'上报：'+local_time(m.get('infoTimestamp')),'数据年龄：'+age_text(s.get('queried_at'),m.get('infoTimestamp')),'速度：'+number(m.get('nowSpeed'))+' km/h','在线：'+boolean(m.get('isConnected'),'是','否'),'充电：'+boolean(m.get('isCharging'),'是','否'),'ACC：'+boolean(m.get('isAccOn'),'已通电','未通电'),'座桶锁原始状态：'+text_value(m.get('is_cushion_lock_on'))]
+    for action in TRIAL_COMMANDS:
+        reasons=control_reasons(s,action)
+        lines.append(action+'：'+('；'.join(reasons) if reasons else '前置条件满足（仍需本人在车旁确认）'))
+    return '\n'.join(lines)
+
+def local_trial(api,action,confirmed_sn,store):
+    # Fresh owner and telemetry recheck; identity must still match pre-confirmation.
+    if action not in TRIAL_COMMANDS:raise APIError('control_not_allowed')
+    previous=store.get('last_trial')
+    if isinstance(previous,dict) and previous.get('result') in ('pending','uncertain','ack_unverified'):
+        raise APIError('previous_trial_unresolved')
+    sn,v=api.owner_vehicle()
+    if sn!=confirmed_sn:raise APIError('vehicle_changed')
+    snap=api.snapshot_for(sn,v)
+    if control_reasons(snap,action):raise APIError('control_precondition_failed')
+    if not api.token or time.monotonic()>=api.expires:raise APIError('control_auth_not_ready')
+    before=parse_time(snap['data'].get('infoTimestamp'))
+    record={'action':action,'time':dt.datetime.now(dt.timezone.utc).isoformat(),'result':'pending'}
+    store.set('last_trial',record)
+    try:
+        resp=http('https://app-api.niu.com/v5/cmd/creat','POST',{'sn':sn,'type':TRIAL_COMMANDS[action]},headers={'token':api.token,'User-Agent':UA})
+    except APIError:
+        record['result']='uncertain';store.set('last_trial',record);return record['result']
+    if type(resp.get('status')) is not int or resp['status']!=0:
+        record['result']='uncertain';store.set('last_trial',record);return record['result']
+    record['result']='ack_unverified';store.set('last_trial',record)
+    # Only ACC target can be compared from known schema. Seat always requires physical confirmation.
+    # Never resend the control command, even when read-back is delayed or authentication expires.
+    if action!='seat':
+        target='yes' if action=='acc-on' else 'no'
+        for _ in range(3):
+            time.sleep(5)
+            try:post=api.snapshot_for(sn,v)
+            except APIError:break
+            m=post['data'];stamp=parse_time(m.get('infoTimestamp'))
+            now=dt.datetime.now(dt.timezone.utc)
+            if stamp and before and stamp>before and 0<=(now-stamp).total_seconds()<=TRIAL_MAX_AGE and boolean(m.get('isConnected'),'yes','no')=='yes' and numeric(m.get('nowSpeed'))==0 and boolean(m.get('isAccOn'),'yes','no')==target:
+                record['result']='cloud_observed';store.set('last_trial',record);break
+    return record['result']
+
+def trial_cli(action):
+    if os.environ.get('NIU_ENABLE_LOCAL_TRIAL')!='1' or not sys.stdin.isatty() or not sys.stdout.isatty():raise APIError('local_interactive_trial_disabled')
+    with exclusive():
+        api=Niu(read_config());sn,v=api.owner_vehicle();snap=api.snapshot_for(sn,v);print(control_report(snap))
+        if control_reasons(snap,action):raise APIError('control_precondition_failed')
+        print('仅限本人在车辆旁、停车稳固、无人骑乘、未充电、周围安全时执行。请准备官方 App/钥匙或物理关机。')
+        print('动作：',action,'；仅发送一次，不重试。座桶动作的实际含义尚未确认。')
+        if input('请输入完整确认语句 '+TRIAL_PHRASE+'：').strip()!=TRIAL_PHRASE:raise APIError('trial_cancelled')
+        store=Store()
+        try:result=local_trial(api,action,sn,store)
+        finally:store.close()
+        print('试验结果：',result,'；必须现场检查车辆。HTTP成功不等于动作成功。')
+        if result!='cloud_observed':print('不要重复发送。现场核对并恢复车辆安全状态后，才可使用 trial-resolve 清除未决记录。')
+
+def trial_resolve():
+    if not sys.stdin.isatty() or not sys.stdout.isatty():raise APIError('interactive_required')
+    with exclusive():
+        store=Store()
+        try:
+            record=store.get('last_trial')
+            if not isinstance(record,dict) or record.get('result') not in ('pending','uncertain','ack_unverified'):
+                print('无未决试验');return
+            print('未决动作：',record.get('action'),'；请先现场确认并恢复车辆安全状态。')
+            if input('输入“我已现场核对并恢复安全状态”确认：').strip()!='我已现场核对并恢复安全状态':raise APIError('trial_cancelled')
+            record['result']='manually_resolved';store.set('last_trial',record)
+        finally:store.close()
+
 def configure():
     secure_dir(CFG.parent)
     with exclusive():
@@ -414,7 +510,8 @@ def main():
     os.umask(0o077)
     logging.basicConfig(level=logging.INFO,format='%(asctime)s %(levelname)s %(message)s')
     p=argparse.ArgumentParser();sub=p.add_subparsers(dest='command',required=True)
-    for name in ('configure','check','run'):sub.add_parser(name)
+    for name in ('configure','check','run','control-check','trial-resolve'):sub.add_parser(name)
+    sub.add_parser('control-trial').add_argument('action',choices=tuple(TRIAL_COMMANDS))
     for name in ('backup','restore'):sub.add_parser(name).add_argument('file')
     a=p.parse_args()
     try:
@@ -423,6 +520,10 @@ def main():
         elif a.command=='restore':restore(a.file)
         elif a.command=='check':
             with exclusive():print(format_status(Niu(read_config()).snapshot()))
+        elif a.command=='control-check':
+            with exclusive():print(control_report(Niu(read_config()).snapshot()))
+        elif a.command=='control-trial':trial_cli(a.action)
+        elif a.command=='trial-resolve':trial_resolve()
         else:
             with exclusive():
                 c=read_config();store=Store()
