@@ -735,14 +735,57 @@ class TelegramControlTest(unittest.TestCase):
         self.assertIsNone(self.store.get('telegram_arm'));http.assert_not_called()
     @patch('niu.time.sleep')
     @patch('niu.http')
-    def test_power_wait_and_recheck(self,http,sleep):
-        self.arm('acc-on')
-        http.side_effect=[self.owner,{'status':0,'data':self.snap(120)['data']},{'status':0,'data':self.snap(5)['data']},self.owner,{'status':0,'data':self.snap(5)['data']},{'status':0},{'status':0,'data':self.snap(1,1)['data']}]
+    def test_shutdown_wait_and_recheck(self,http,sleep):
+        self.arm('acc-off')
+        http.side_effect=[self.owner,{'status':0,'data':self.snap(120,1)['data']},{'status':0,'data':self.snap(5,1)['data']},self.owner,{'status':0,'data':self.snap(5,1)['data']},{'status':0},{'status':0,'data':self.snap(1,0)['data']}]
         with patch.object(self.bot,'api'):
             self.bot.handle(self.cb('select','a'*24));a=self.store.get('telegram_arm')
             self.assertEqual(a['phase'],'confirm');self.assertEqual(http.call_count,3)
             self.bot.handle(self.cb('confirm',a['nonce']))
-        self.assertEqual(http.call_count,7);self.assertEqual(http.call_args_list[5].args[2],{'sn':'vehicle0','type':'acc_on'});self.assertEqual(self.store.get('last_trial')['result'],'cloud_observed');self.assertEqual(sleep.call_count,2)
+        self.assertEqual(http.call_count,7);self.assertEqual(http.call_args_list[5].args[2],{'sn':'vehicle0','type':'acc_off'});self.assertEqual(self.store.get('last_trial')['result'],'cloud_observed');self.assertEqual(sleep.call_count,2)
+    @patch('niu.time.sleep')
+    @patch('niu.http')
+    def test_start_stale_no_wait_single_send(self,http,sleep):
+        self.arm('acc-on')
+        http.side_effect=[self.owner,{'status':0,'data':self.snap(140)['data']},self.owner,{'status':0,'data':self.snap(145)['data']},{'status':0},{'status':0,'data':self.snap(1,1)['data']}]
+        with patch.object(self.bot,'api') as api:
+            self.bot.handle(self.cb('select','a'*24));a=self.store.get('telegram_arm')
+            self.assertEqual(a['phase'],'confirm');self.assertEqual(http.call_count,2)
+            self.assertIn('旧上报不代表现场现状',api.call_args.args[1]['text'])
+            self.assertIn('不触碰油门',api.call_args.args[1]['text'])
+            sleep.assert_not_called()
+            self.bot.handle(self.cb('confirm',a['nonce']))
+            self.bot.handle(self.cb('confirm',a['nonce']))
+        self.assertEqual(http.call_count,6)
+        self.assertEqual(http.call_args_list[4].args[2],{'sn':'vehicle0','type':'acc_on'})
+        self.assertEqual(self.store.get('last_trial')['result'],'cloud_observed')
+        sleep.assert_called_once_with(5)
+    @patch('niu.time.sleep')
+    @patch('niu.http')
+    def test_start_reject_invalid_telemetry_at_both_stages(self,http,sleep):
+        bads=[self.snap(1201),self.snap(-60),self.snap(5,infoTimestamp=None),
+              self.snap(140,nowSpeed=1),self.snap(140,nowSpeed=None),
+              self.snap(140,isCharging=True),self.snap(140,isCharging=None),
+              self.snap(140,isConnected=False),self.snap(140,isConnected=None),
+              self.snap(140,acc=1),self.snap(140,acc=None),
+              self.snap(140,lockStatus=0),self.snap(140,lockStatus=None),
+              self.snap(5,lockStatus=None)]
+        for phase in ('select','confirm'):
+            for bad in bads:
+                with self.subTest(phase=phase,data=bad['data']):
+                    extra={'phase':'confirm','confirmed_until':niu.time.time()+25} if phase=='confirm' else {}
+                    self.arm('acc-on',**extra)
+                    http.reset_mock();http.side_effect=[self.owner,{'status':0,'data':bad['data']}]
+                    with patch.object(self.bot,'api'):self.bot.handle(self.cb(phase,'a'*24))
+                    self.assertEqual(http.call_count,2);self.assertIsNone(self.store.get('telegram_arm'));self.assertIsNone(self.store.get('last_trial'))
+        sleep.assert_not_called()
+    @patch('niu.http')
+    def test_start_timeout_no_replay(self,http):
+        arm=self.arm('acc-on',phase='confirm',confirmed_until=niu.time.time()+25)
+        http.side_effect=[self.owner,{'status':0,'data':self.snap(140)['data']},niu.APIError('network_timeout')]
+        with patch.object(self.bot,'api'):
+            self.bot.handle(self.cb('confirm',arm['nonce']));self.bot.handle(self.cb('confirm',arm['nonce']))
+        self.assertEqual(http.call_count,3);self.assertEqual(self.store.get('last_trial')['result'],'uncertain')
     @patch('niu.http')
     def test_final_stale_or_moving_power_no_send(self,http):
         for bad in [self.snap(80,1),self.snap(5,1,nowSpeed=1)]:
@@ -752,8 +795,8 @@ class TelegramControlTest(unittest.TestCase):
             self.assertEqual(http.call_count,2);self.assertIsNone(self.store.get('telegram_arm'))
     @patch('niu.time.sleep')
     @patch('niu.http')
-    def test_power_stale_never_sends_after_wait_timeout(self,http,sleep):
-        self.arm('acc-on');http.side_effect=[self.owner]+[{'status':0,'data':self.snap(180)['data']}]*5
+    def test_shutdown_stale_never_sends_after_wait_timeout(self,http,sleep):
+        self.arm('acc-off');http.side_effect=[self.owner]+[{'status':0,'data':self.snap(180,1)['data']}]*5
         with patch.object(self.bot,'api'):self.bot.handle(self.cb('select','a'*24))
         self.assertEqual(http.call_count,6);self.assertIsNone(self.store.get('telegram_arm'));self.assertIsNone(self.store.get('last_trial'))
     @patch('niu.http')

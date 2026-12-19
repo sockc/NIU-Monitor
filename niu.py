@@ -27,7 +27,7 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-VERSION = '0.3.0-rc11c'
+VERSION = '0.3.0-rc11d'
 ROOT = Path(os.environ.get('NIU_ROOT', Path(__file__).resolve().parent))
 CFG = ROOT / 'config' / 'config.json'
 DATA = ROOT / 'data'
@@ -671,7 +671,8 @@ class Bot:
             if time.monotonic()<self.retry_after:raise APIError('cloud_retry_wait')
             if unresolved_trial(self.store):raise APIError('previous_trial_unresolved')
             if phase=='select':
-                self.control_reply(owner,'正在只读核对车辆状态，若数据较旧最多等待约60秒；不会发送控制指令。')
+                message='正在只读核对车辆状态，若数据较旧最多等待约60秒；不会发送控制指令。' if arm['action']=='acc-off' else '正在只读核对车辆上次上报，不等待刷新；目前尚未发送控制指令。'
+                self.control_reply(owner,message)
                 snap=telegram_preflight(self.niu,arm)
                 data_age=telemetry_age(snap)
                 now=time.time();expires=min(arm['expires_at'],now+30)
@@ -679,7 +680,9 @@ class Bot:
                 arm=dict(arm,phase='confirm',nonce=secrets.token_hex(12),confirmed_until=expires)
                 self.store.set('telegram_arm',arm)
                 label=CONTROL_LABELS[arm['action']]
-                self.control_reply(owner,f'确认{label}？\n车辆上报：{data_age:.1f} 秒前。\n本人必须仍在车旁，亲眼确认停车稳固、无人骑乘、未充电、周围安全；打开座桶或开机前确认未通电，关机前确认已通电且静止。\n30秒内确认，执行前再次复核。',[[{'text':'本人在车旁，确认'+label,'callback_data':'ctl:confirm:'+arm['nonce']}],[{'text':'取消','callback_data':'ctl:cancel:'+arm['nonce']}]])
+                safety={'seat':'确认车锁已锁定、未通电、座桶已关闭且活动范围安全。','acc-on':'确认车锁已锁定、未通电、座桶已关闭，不触碰油门。','acc-off':'确认已通电且静止。'}[arm['action']]
+                freshness='（旧上报不代表现场现状）' if data_age>TRIAL_MAX_AGE else ''
+                self.control_reply(owner,f'确认{label}？\n车辆上报：{data_age:.1f} 秒前{freshness}。\n本人必须仍在车旁，亲眼确认停车稳固、无人骑乘、未充电、周围安全。{safety}\n30秒内确认，执行前再次复核。',[[{'text':'本人在车旁，确认'+label,'callback_data':'ctl:confirm:'+arm['nonce']}],[{'text':'取消','callback_data':'ctl:cancel:'+arm['nonce']}]])
                 return
             # This callback is the final explicit on-site confirmation. No future queued control.
             record=telegram_control_once(self.niu,arm,self.store)
@@ -946,6 +949,7 @@ def telegram_arm_cli(action,owner=None):
             api=Niu(c,local_auth_cache());sn,v=api.owner_vehicle()
             if not isinstance(v.get('sku_name'),str) or not v['sku_name'].startswith('FX 风速'):raise APIError('control_not_allowed')
             print('单次 Telegram 现场授权：'+CONTROL_LABELS[action]+'。仅本人在车旁、停车稳固、无人骑乘、未充电、周围安全时启用。不是无人现场远程控制。')
+            if action=='acc-on':print('开机前确认车锁已锁定、未通电、座桶已关闭，不触碰油门。旧上报不能证明现场安全。')
             print('授权有效5分钟，只能选中指定动作；Telegram 还需二次确认，超时自动失效。')
             confirm_keyword('ARM')
             now=time.time()
@@ -958,12 +962,16 @@ def telemetry_age(s):
     return (dt.datetime.now(dt.timezone.utc)-stamp).total_seconds() if stamp else None
 
 def telegram_control_reasons(s,action):
-    age=telemetry_age(s)
-    if action=='seat' and age is not None and age>TRIAL_MAX_AGE:
-        return stale_seat_reasons(s)[0]
-    reasons=control_reasons(s,action)
+    now=dt.datetime.now(dt.timezone.utc)
+    stamp=parse_time(s['data'].get('infoTimestamp'))
+    age=(now-stamp).total_seconds() if stamp else None
+    # Seat and startup only: bounded last-known parked state plus on-site confirmation.
+    # Shutdown always requires fresh telemetry, including at the final wire check.
+    if action in ('seat','acc-on') and age is not None and age>TRIAL_MAX_AGE:
+        return stale_seat_reasons(s,now)[0]
+    reasons=control_reasons(s,action,now)
     if not isinstance(s.get('model'),str) or not s['model'].startswith('FX 风速'):reasons.append('车型未验收')
-    if action=='seat' and boolean(s['data'].get('lockStatus'),'yes','no')!='yes':reasons.append('车辆锁定未确认')
+    if action in ('seat','acc-on') and boolean(s['data'].get('lockStatus'),'yes','no')!='yes':reasons.append('车辆锁定未确认')
     return reasons
 
 def telegram_preflight(api,arm):
@@ -975,8 +983,8 @@ def telegram_preflight(api,arm):
         if time.monotonic()>=deadline:raise APIError('control_wait_timeout')
         snap=api.snapshot_for(sn,v);reasons=telegram_control_reasons(snap,arm['action'])
         if not reasons and time.monotonic()<deadline:return snap
-        # Only wait for a stale timestamp on power controls; all other uncertainty stops.
-        if arm['action']=='seat' or reasons!=['上报时间超过30秒或无有效时间']:raise APIError('control_precondition_failed')
+        # Only shutdown may wait for a fresh timestamp. Other uncertainty stops.
+        if arm['action']!='acc-off' or reasons!=['上报时间超过30秒或无有效时间']:raise APIError('control_precondition_failed')
         age=telemetry_age(snap)
         if age is None or age<0:raise APIError('control_precondition_failed')
         if i==4 or deadline-time.monotonic()<15:break
