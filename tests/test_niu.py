@@ -15,7 +15,7 @@ class Test(unittest.TestCase):
         with self.assertRaises(ValueError):niu.validate_config(dict(C,owner_ids=[]))
     @patch('niu.http')
     def test_read_only(self,http):
-        a=niu.Niu(C)
+        a=niu.Niu(C,allow_login=True)
         with self.assertRaises(niu.APIError):a.query('/remote/control')
         http.assert_not_called()
         http.side_effect=[{'data':{'token':{'access_token':'x'}}},{'status':0,'data':{'items':[{'sn_id':'x','isMaster':True}]}},{'status':0,'data':{'isConnected':True}}]
@@ -23,7 +23,7 @@ class Test(unittest.TestCase):
     @patch('niu.http')
     def test_reject_shared(self,http):
         http.side_effect=[{'data':{'token':{'access_token':'x'}}},{'status':0,'data':{'items':[{'sn_id':'x','isMaster':False}]}}]
-        with self.assertRaisesRegex(niu.APIError,'owner_required'):niu.Niu(C).snapshot()
+        with self.assertRaisesRegex(niu.APIError,'owner_required'):niu.Niu(C,allow_login=True).snapshot()
     def test_store_restart(self):
         with tempfile.TemporaryDirectory() as d:
             p=Path(d)/'db';s=niu.Store(p);s.set('offset',123);s.close();s=niu.Store(p);self.assertEqual(s.get('offset'),123);s.close()
@@ -51,22 +51,31 @@ class AuthCacheTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             path=Path(d)/'auth.json';cache=niu.AuthCache(path,'config1')
             http.side_effect=[{'data':{'token':{'access_token':'test-token','expires_in':3600}}},{'status':0,'data':{'items':[]}}, {'status':0,'data':{'items':[]}}]
-            niu.Niu(C,cache).query('/v5/scooter/list');niu.Niu(C,niu.AuthCache(path,'config1')).query('/v5/scooter/list')
+            niu.Niu(C,cache,allow_login=True).query('/v5/scooter/list');niu.Niu(C,niu.AuthCache(path,'config1')).query('/v5/scooter/list')
             self.assertEqual(http.call_count,3);self.assertEqual(sum('oauth2/token' in call.args[0] for call in http.call_args_list),1)
             self.assertEqual(path.stat().st_mode & 0o777,0o600);self.assertIsNone(niu.Niu(C,niu.AuthCache(path,'config2')).token)
     @patch('niu.http')
     def test_login_failure_cooldown_persists(self,http):
         with tempfile.TemporaryDirectory() as d:
             cache=niu.AuthCache(Path(d)/'auth.json','config1');http.return_value={'code':123,'message':'操作频繁，请稍后重试，sensitive-test'}
-            with self.assertRaisesRegex(niu.APIError,'login_rate_limited'):niu.Niu(C,cache).login()
-            with self.assertRaisesRegex(niu.APIError,'login_cooldown'):niu.Niu(C,cache).login()
+            with self.assertRaisesRegex(niu.APIError,'login_rate_limited'):niu.Niu(C,cache,allow_login=True).login()
+            with self.assertRaisesRegex(niu.APIError,'login_cooldown'):niu.Niu(C,cache,allow_login=True).login()
             self.assertEqual(http.call_count,1)
     @patch('niu.http')
     def test_expired_cached_token_invalidated(self,http):
         with tempfile.TemporaryDirectory() as d:
             cache=niu.AuthCache(Path(d)/'auth.json','cfg');cache.save('old',niu.time.time()+100,0)
             http.side_effect=[niu.APIError('http_error',401),{'data':{'token':{'access_token':'new','expires_in':3600}}},{'status':0,'data':{}}]
-            niu.Niu(C,cache).query('/v5/scooter/list');self.assertEqual(cache.load()['token'],'new');self.assertEqual(http.call_count,3)
+            with self.assertRaisesRegex(niu.APIError,'manual_authorization_required'):niu.Niu(C,cache).query('/v5/scooter/list')
+            self.assertIsNone(cache.load()['token']);self.assertEqual(http.call_count,1)
+    @patch('niu.http')
+    def test_default_no_password_login(self,http):
+        with tempfile.TemporaryDirectory() as d:
+            cache=niu.AuthCache(Path(d)/'auth.json','cfg')
+            with self.assertRaisesRegex(niu.APIError,'manual_authorization_required'):niu.Niu(C,cache).query('/v5/scooter/list')
+            cache.save(None,0,niu.time.time()-1)
+            with self.assertRaisesRegex(niu.APIError,'manual_authorization_required'):niu.Niu(C,cache).query('/v5/scooter/list')
+            http.assert_not_called()
     def test_cache_permission(self):
         with tempfile.TemporaryDirectory() as d:
             p=Path(d)/'auth.json';p.write_text('{}');p.chmod(0o644)

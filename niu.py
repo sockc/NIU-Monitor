@@ -1,4 +1,4 @@
-"""NIU Monitor 0.3.0-rc2: owner-only, read-only cloud client and Telegram bot."""
+"""NIU Monitor 0.3.0-rc3: owner-only, read-only cloud client and Telegram bot."""
 import argparse
 import contextlib
 import datetime as dt
@@ -22,7 +22,7 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-VERSION = '0.3.0-rc2'
+VERSION = '0.3.0-rc3'
 ROOT = Path(os.environ.get('NIU_ROOT', Path(__file__).resolve().parent))
 CFG = ROOT / 'config' / 'config.json'
 DATA = ROOT / 'data'
@@ -146,8 +146,8 @@ def login_error(r):
     return APIError(kind,next((x for x in codes if type(x) is int),None))
 
 class Niu:
-    def __init__(self,c,auth_cache=None):
-        self.c=c; self.token=None; self.expires=0; self.next_login=0; self.auth_cache=auth_cache
+    def __init__(self,c,auth_cache=None,allow_login=False):
+        self.allow_login=allow_login; self.c=c; self.token=None; self.expires=0; self.next_login=0; self.auth_cache=auth_cache
         if auth_cache:
             saved=auth_cache.load(); wall=time.time(); now=time.monotonic()
             t=saved.get('token'); end=saved.get('expires_at'); cooldown=saved.get('not_before')
@@ -161,6 +161,7 @@ class Niu:
     def invalidate(self):
         self.token=None;self.expires=0;self.persist_auth()
     def login(self):
+        if not self.allow_login:raise APIError('manual_authorization_required')
         now=time.monotonic()
         if now < self.next_login: raise APIError('login_cooldown')
         self.token=None;self.expires=0;self.next_login=now+60;self.persist_auth()
@@ -196,7 +197,8 @@ class Niu:
             except APIError as ex:
                 if ex.status==401 or ex.kind=='auth_expired':
                     self.invalidate()
-                    if not attempt:self.login();continue
+                    if not attempt and self.allow_login:self.login();continue
+                    if not self.allow_login:raise APIError('manual_authorization_required') from None
                 raise
     def owner_vehicle(self):
         items=self.query('/v5/scooter/list').get('items')
@@ -501,6 +503,28 @@ def trial_resolve():
             record['result']='manually_resolved';store.set('last_trial',record)
         finally:store.close()
 
+def auth_status():
+    with exclusive():
+        api=Niu(read_config(),local_auth_cache())
+        now=time.monotonic()
+        print('小牛登录状态（本地检查，不访问小牛服务器）')
+        print('Token：'+('本地有效期内，未验证服务器' if api.token and api.expires>now else '未授权或已过期'))
+        print('冷却剩余：',max(0,math.ceil(api.next_login-now)),'秒')
+        print('自动密码登录：关闭；需官方 App 恢复后手动授权')
+
+def authorize():
+    if not sys.stdin.isatty() or not sys.stdout.isatty():raise APIError('interactive_required')
+    with exclusive():
+        api=Niu(read_config(),local_auth_cache(),allow_login=True)
+        now=time.monotonic()
+        if api.token and api.expires>now:
+            print('已有有效期内缓存 Token，不重复登录。可使用 check 核对。');return
+        if api.next_login>now:raise APIError('login_cooldown')
+        print('仅当官方小牛 App 已能正常登录并且账号风控已解除时继续。此操作可能影响官方 App 会话。')
+        if input('请输入“官方App已恢复，确认单次授权”\n> ').strip()!='官方App已恢复，确认单次授权':raise APIError('trial_cancelled')
+        api.login();api.allow_login=False
+        print('授权成功，Token 已保存。请检查官方 App 是否仍能正常使用。不会自动重复登录。')
+
 def configure():
     secure_dir(CFG.parent)
     with exclusive():
@@ -555,7 +579,7 @@ def main():
     os.umask(0o077)
     logging.basicConfig(level=logging.INFO,format='%(asctime)s %(levelname)s %(message)s')
     p=argparse.ArgumentParser();sub=p.add_subparsers(dest='command',required=True)
-    for name in ('configure','check','run','control-check','trial-resolve'):sub.add_parser(name)
+    for name in ('configure','check','run','control-check','trial-resolve','auth-status','authorize'):sub.add_parser(name)
     sub.add_parser('control-trial').add_argument('action',choices=tuple(TRIAL_COMMANDS))
     for name in ('backup','restore'):sub.add_parser(name).add_argument('file')
     a=p.parse_args()
@@ -567,6 +591,8 @@ def main():
             with exclusive():print(format_status(Niu(read_config(),local_auth_cache()).snapshot()))
         elif a.command=='control-check':
             with exclusive():print(control_report(Niu(read_config(),local_auth_cache()).snapshot()))
+        elif a.command=='auth-status':auth_status()
+        elif a.command=='authorize':authorize()
         elif a.command=='control-trial':trial_cli(a.action)
         elif a.command=='trial-resolve':trial_resolve()
         else:

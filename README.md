@@ -1,4 +1,4 @@
-# NIU Monitor V0.3.0-RC2（只读 Bot + 本地试验候选版）
+# NIU Monitor V0.3.0-RC3（只读 Bot + 本地试验候选版）
 
 在个人 VPS 上通过 Telegram 查询本人小牛车辆。无需公网入站端口，无需手机安装额外客户端。官方微信负责实时报警；Bot 不处理报警且仍然只读。RC1 增加默认关闭、仅 VPS 交互终端可启用的单次实车试验；未验证的动作不会出现在 Telegram。
 
@@ -10,6 +10,8 @@
 git clone https://github.com/sockc/NIU-Monitor.git
 cd NIU-Monitor
 python3 niu.py configure
+# 确认官方小牛 App 登录正常后，才可进行单次手动授权
+python3 niu.py authorize
 python3 niu.py check
 export NIU_UID=$(id -u) NIU_GID=$(id -g)
 docker compose up -d --build
@@ -35,6 +37,8 @@ GPG 会要求输入独立备份口令。安全传输 `niu.gpg` 到新机（例�
 新机在干净的仓库目录下：
 ```bash
 python3 niu.py restore /path/to/niu.gpg
+# 迁移不包含 Token；官方 App 正常时才手动授权
+python3 niu.py authorize
 python3 niu.py check
 export NIU_UID=$(id -u) NIU_GID=$(id -g)
 docker compose up -d --build
@@ -80,4 +84,8 @@ docker compose up -d --build
 
 ## RC2 登录稳定性
 
-登录响应失败后至少等待 5 分钟再进行认证；冷却跨程序重启保留。查询认证过期时只重试只读查询；控制指令仍不重发。日志仅记录错误类别及数字状态码，不输出账号、密码、Token 或原始服务器响应。若服务器要求验证码或风险验证，请使用官方 App 确认账号状态，不绕过限制。
+登录响应失败后至少等待 5 分钟再进行认证；冷却跨程序重启保留。RC3 起查询认证过期直接停止，不自动密码登录；控制指令仍不重发。日志仅记录错误类别及数字状态码，不输出账号、密码、Token 或原始服务器响应。若服务器要求验证码或风险验证，请使用官方 App 确认账号状态，不绕过限制。
+
+## RC3 账号保护（重要）
+
+实际测试出现小牛登录错误 20021，并出现官方 App 同时掉线。暂停所有第三方登录，优先使用官方 App 恢复账号，必要时联系官方客服。官方未确认限制时间；不要反复尝试。RC3 禁用所有运行时自动密码登录，仅允许本人在交互终端手动 `authorize`，并确认官方 App 已恢复。不得用于绕过账号限制。`auth-status` 仅检查本机缓存、无网络请求。缓存失效或被服务器拒绝后，Bot 提示需手动授权，不会自动重新获取 Token。控车试验仍然默认关闭。
