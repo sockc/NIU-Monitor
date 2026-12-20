@@ -576,6 +576,24 @@ class NetworkRetryTest(unittest.TestCase):
             self.bot.mark_failure(kind,status);self.assertAlmostEqual(self.bot.retry_after-niu.time.monotonic(),delay,delta=1)
         self.assertNotIn('http_error',niu.TRANSIENT_READ_ERRORS)
     @patch('niu.http')
+    def test_repeated_server_errors_backoff_and_preserve_restart(self,http):
+        for delay in (30,60,120,240,300,600,1800,3600,3600):
+            self.bot.mark_failure('http_error',500,'/v5/scooter/list')
+            self.assertAlmostEqual(self.bot.retry_after-niu.time.monotonic(),delay,delta=1)
+        restarted=niu.Bot(C,self.store,self.auth)
+        self.assertEqual(restarted.read_failure_streak,8)
+        self.assertAlmostEqual(restarted.retry_after-niu.time.monotonic(),3600,delta=1)
+        self.assertIn('车辆列表',restarted.health())
+        restarted.heartbeat();http.assert_not_called()
+        restarted.mark_success();self.assertEqual(restarted.read_failure_streak,0)
+    @patch('niu.http')
+    def test_read_endpoint_diagnostic_distinguishes_vehicle_status(self,http):
+        http.side_effect=[{'status':0,'data':{'items':[{'sn_id':'vehicle0','isMaster':True}]}},niu.APIError('http_error',500)]
+        with self.assertRaisesRegex(niu.APIError,'http_error'):self.bot.snapshot()
+        self.assertEqual(self.store.get('cloud_last_failure')['endpoint'],'/v5/scooter/motor_data/index_info')
+        self.assertIn('车辆状态',self.bot.health())
+        self.assertEqual(http.call_count,2)
+    @patch('niu.http')
     def test_read_503_health_redacted(self,http):
         http.side_effect=niu.APIError('http_error',503)
         self.bot.heartbeat()
@@ -1138,6 +1156,15 @@ class TelegramControlTest(unittest.TestCase):
             with self.assertRaisesRegex(niu.APIError,'telegram_panel_delivery_failed'):self.bot.reply_panel(42,'新面板',{'message_id':9})
             self.assertEqual(api.call_count,1)
         http.assert_not_called()
+    @patch('niu.http')
+    def test_control_read_backoff_reports_real_error_no_write(self,http):
+        self.enable_menu()
+        self.bot.mark_failure('http_error',500,'/v5/scooter/list')
+        with patch.object(self.bot,'api') as api:
+            self.bot.handle(self.cb('begin','acc-on'))
+            msg=api.call_args.args[1]['text']
+            self.assertIn('云端读取退避期间',msg);self.assertIn('HTTP 500',msg);self.assertIn('剩余',msg)
+        self.assertIsNone(self.store.get('last_trial'));http.assert_not_called()
     @patch('niu.http')
     def test_local_arm_creates_only_selected_action_no_write(self,http):
         import io,contextlib

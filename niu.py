@@ -27,7 +27,7 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-VERSION = '0.3.0-rc13'
+VERSION = '0.3.0-rc13a'
 ROOT = Path(os.environ.get('NIU_ROOT', Path(__file__).resolve().parent))
 CFG = ROOT / 'config' / 'config.json'
 DATA = ROOT / 'data'
@@ -39,6 +39,7 @@ class APIError(Exception):
     def __init__(self, kind, status=None):
         super().__init__(kind)
         self.kind, self.status = kind, status
+        self.endpoint=None
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs):
@@ -316,7 +317,9 @@ class Niu:
                     if not self.allow_login:raise APIError('manual_authorization_required') from None
                 raise
     def owner_vehicle(self):
-        items=self.query('/v5/scooter/list').get('items')
+        try:items=self.query('/v5/scooter/list').get('items')
+        except APIError as ex:
+            ex.endpoint='/v5/scooter/list';raise
         if not isinstance(items,list) or self.c['vehicle_index']>=len(items): raise APIError('vehicle_missing')
         v=items[self.c['vehicle_index']]
         if not isinstance(v,dict) or v.get('isMaster') is not True: raise APIError('owner_required')
@@ -324,7 +327,9 @@ class Niu:
         if not isinstance(sn,str) or not sn: raise APIError('vehicle_missing')
         return sn,v
     def snapshot_for(self,sn,v):
-        m=self.query('/v5/scooter/motor_data/index_info',{'sn':sn})
+        try:m=self.query('/v5/scooter/motor_data/index_info',{'sn':sn})
+        except APIError as ex:
+            ex.endpoint='/v5/scooter/motor_data/index_info';raise
         return {'model':v.get('sku_name'), 'name':v.get('scooter_name'),'expire_time':v.get('expire_time'),'data':m,'queried_at':dt.datetime.now(dt.timezone.utc).isoformat()}
     def snapshot(self):
         sn,v=self.owner_vehicle()
@@ -456,12 +461,17 @@ def allowed(msg, owners):
 PROBE_INTERVAL=1800
 FAILURE_RETRY=300
 READ_RETRY_STEPS=(30,60,120,240,300)
+HTTP5XX_RETRY_STEPS=READ_RETRY_STEPS+(600,1800,3600)
+READ_ENDPOINTS={'/v5/scooter/list':'车辆列表','/v5/scooter/motor_data/index_info':'车辆状态'}
+
+def read_retry_steps(kind,status=None):
+    return HTTP5XX_RETRY_STEPS if kind=='http_error' and type(status) is int and 500<=status<=599 else READ_RETRY_STEPS
 
 def transient_read_error(kind,status=None):
     return kind in TRANSIENT_READ_ERRORS or kind=='http_error' and type(status) is int and 500<=status<=599
 
 def read_error_label(kind,status=None):
-    labels={'network_timeout':'网络请求超时','network_dns_error':'DNS 解析失败','network_connection_error':'网络连接异常','network_tls_error':'TLS 证书或握手异常','response_json_error':'云端响应无法解析','network_or_json_error':'网络或响应解析异常（旧记录）','cloud_read_paused':'云端限流','cloud_access_restricted':'云端访问受限','manual_authorization_required':'需要人工授权','refresh_failed':'续期失败或中断','business_error':'云端业务错误','invalid_data':'云端数据格式异常','owner_required':'车主身份未确认','vehicle_missing':'车辆不存在','invalid_response':'云端响应结构错误','response_too_large':'云端响应过大','http_error':'HTTP 请求错误'}
+    labels={'network_timeout':'网络请求超时','network_dns_error':'DNS 解析失败','network_connection_error':'网络连接异常','network_tls_error':'TLS 证书或握手异常','response_json_error':'云端响应无法解析','network_or_json_error':'网络或响应解析异常（旧记录）','cloud_read_paused':'云端限流','cloud_access_restricted':'云端访问受限','manual_authorization_required':'需要人工授权','refresh_failed':'续期失败或中断','business_error':'云端业务错误','invalid_data':'云端数据格式异常','owner_required':'车主身份未确认','vehicle_missing':'车辆不存在','invalid_response':'云端响应结构错误','response_too_large':'云端响应过大','http_error':'HTTP 请求错误','cloud_retry_wait':'云端读取退避期间','query_cooldown':'查询冷却期间','login_cooldown':'授权冷却期间','cloud_rate_limited':'云端限流'}
     return labels.get(kind,'未分类错误')+(f'（HTTP {status}）' if type(status) is int and 100<=status<=599 else '')
 AUTH_ALERTS={
     'manual_authorization_required':'Token 未授权、过期或已被云端拒绝。小牛请求已暂停；请先检查官方 App，再在 VPS 查看授权状态；如有续期凭据可手动试验，否则仅在账号正常时授权。',
@@ -481,8 +491,9 @@ class Bot:
         previous=store.get('cloud_health')
         if isinstance(previous,dict) and isinstance(previous.get('state'),str) and transient_read_error(previous['state'],previous.get('status')):
             end=previous.get('retry_until');count=previous.get('consecutive_failures');wall=time.time()
-            if type(end) in (int,float) and 0<end-wall<=301 and type(count) is int and 1<=count<=len(READ_RETRY_STEPS):
-                self.retry_after=time.monotonic()+end-wall;self.next_probe=self.retry_after;self.read_failure_streak=count
+            steps=read_retry_steps(previous['state'],previous.get('status'))
+            if type(end) in (int,float) and -86400<end-wall<=steps[-1]+1 and type(count) is int and 1<=count<=len(steps):
+                self.retry_after=time.monotonic()+max(0,end-wall);self.next_probe=self.retry_after;self.read_failure_streak=count
     def api(self,method,params):
         if method not in ('getUpdates','sendMessage','getMe','answerCallbackQuery','editMessageText','sendLocation'):raise APIError('telegram_method_not_allowed')
         r=http(self.url+method,'POST',params,timeout=45)
@@ -496,19 +507,21 @@ class Bot:
             if isinstance(incident,dict) and incident.get('kind')=='cloud_access_restricted':return 'cloud_access_restricted'
             return 'manual_authorization_required'
         return None
-    def mark_failure(self,kind,status=None):
+    def mark_failure(self,kind,status=None,endpoint=None):
         self.cache=None;self.verified=False
         record={'state':kind,'checked_at':utc_now()}
         if type(status) is int:record['status']=status
+        if endpoint in READ_ENDPOINTS:record['endpoint']=endpoint
         if transient_read_error(kind,status):
-            self.read_failure_streak=min(self.read_failure_streak+1,len(READ_RETRY_STEPS))
-            delay=READ_RETRY_STEPS[self.read_failure_streak-1]
+            steps=read_retry_steps(kind,status)
+            self.read_failure_streak=min(self.read_failure_streak+1,len(steps))
+            delay=steps[self.read_failure_streak-1]
             record.update(retry_until=time.time()+delay,consecutive_failures=self.read_failure_streak)
         else:
             self.read_failure_streak=0;delay=FAILURE_RETRY
         self.store.set('cloud_health',record);self.store.set('cloud_last_failure',record)
         self.retry_after=time.monotonic()+delay;self.next_probe=self.retry_after
-        LOG.warning('云端读取/状态异常：%s (%s)，读取退避 %s 秒',kind,status if type(status) is int else '-',delay)
+        LOG.warning('云端读取/状态异常：%s (%s)，接口 %s，读取退避 %s 秒',kind,status if type(status) is int else '-',READ_ENDPOINTS.get(endpoint,'未知'),delay)
         if kind in AUTH_ALERTS:
             existing=self.store.get('auth_incident')
             if not isinstance(existing,dict) or existing.get('kind')!=kind:
@@ -533,7 +546,7 @@ class Bot:
         if now-self.last_query>=15 or self.cache is None:
             self.cache=None;self.last_query=now
             try:self.cache=self.niu.snapshot()
-            except APIError as ex:self.mark_failure(ex.kind,ex.status);raise
+            except APIError as ex:self.mark_failure(ex.kind,ex.status,ex.endpoint);raise
             self.mark_success()
         return self.cache
     def maybe_auto_refresh(self):
@@ -542,7 +555,7 @@ class Bot:
         if due is None or time.time()<due or now<max(self.retry_after,self.niu.next_login,self.niu.read_after):return False
         # Fresh owner read before any authentication request: no refresh after rejection.
         try:self.niu.owner_vehicle()
-        except APIError as ex:self.mark_failure(ex.kind,ex.status);return True
+        except APIError as ex:self.mark_failure(ex.kind,ex.status,ex.endpoint);return True
         # Discard cached vehicle response from previous auth generation.
         self.cache=None;self.verified=False
         self.niu.allow_refresh=True
@@ -558,7 +571,7 @@ class Bot:
         self.alert_retry={k:v for k,v in self.alert_retry.items() if k[0]!='refresh_notice'}
         self.store.set('refresh_notice',{'attempt':self.niu.last_refresh_at,'verified':False,'review':self.niu.refresh_result=='review_required','sent':[]})
         try:self.niu.owner_vehicle()
-        except APIError as ex:self.mark_failure(ex.kind,ex.status)
+        except APIError as ex:self.mark_failure(ex.kind,ex.status,ex.endpoint)
         else:self.mark_success()
         return True
     def heartbeat(self):
@@ -572,7 +585,7 @@ class Bot:
                 if not isinstance(incident,dict) or incident.get('kind')!=problem:self.mark_failure(problem)
             elif now>=self.next_probe and now>=self.retry_after:
                 try:self.niu.owner_vehicle()
-                except APIError as ex:self.mark_failure(ex.kind,ex.status)
+                except APIError as ex:self.mark_failure(ex.kind,ex.status,ex.endpoint)
                 else:self.mark_success()
         self.notify_incident()
         self.notify_refresh()
@@ -615,7 +628,7 @@ class Bot:
             '最近续期尝试：'+local_time(self.niu.last_refresh_at)+'（北京时间）',
             '请求暂停剩余：'+str(math.ceil(max(0,self.niu.read_after-now,self.retry_after-now)))+' 秒',
             '最近云端成功：'+local_time(self.store.get('cloud_last_success'))+'（北京时间）',
-            '最近失败：'+last_failure,
+            '最近失败：'+last_failure+(' · '+READ_ENDPOINTS[failure['endpoint']] if isinstance(failure,dict) and failure.get('endpoint') in READ_ENDPOINTS else ''),
             '云端检查：低频只读；自动密码登录关闭',
             '车辆控制：'+('现场菜单已启用（关机试验）' if any(menu_control_policy(self.store,self.niu,o) for o in self.c['owner_ids']) else '现场单次授权试验'),'本次启动：'+local_time(self.started)+'（北京时间）',
             '本页不主动请求小牛云端。'])
@@ -767,9 +780,16 @@ class Bot:
                 if phase=='select':rearm_control(self.store,arm)
                 raise
             if ex.kind not in CONTROL_REJECTIONS and ex.kind not in ('cloud_retry_wait','query_cooldown'):
-                self.mark_failure(ex.kind,ex.status)
+                self.mark_failure(ex.kind,ex.status,ex.endpoint)
             retry=ex.kind in ('trial_confirmation_expired','control_execution_timeout') and rearm_control(self.store,arm)
-            self.control_reply(owner,'本次试验已停止（'+CONTROL_REJECTIONS.get(ex.kind,AUTH_ALERTS.get(ex.kind,read_error_label(ex.kind,ex.status)))+'）。不会自动重发。'+('\n未发送车辆指令；仍在车旁时重新发送 /control。' if retry else ''))
+            reason=CONTROL_REJECTIONS.get(ex.kind,AUTH_ALERTS.get(ex.kind,read_error_label(ex.kind,ex.status)))
+            if ex.kind=='cloud_retry_wait':
+                failure=self.store.get('cloud_last_failure')
+                reason+='，剩余 '+str(math.ceil(max(0,self.retry_after-time.monotonic())))+' 秒'
+                if isinstance(failure,dict):reason+='；最近失败：'+read_error_label(failure.get('state'),failure.get('status'))
+            if ex.endpoint in READ_ENDPOINTS:reason+=' · '+READ_ENDPOINTS[ex.endpoint]
+            if reason=='未分类错误' and re.fullmatch(r'[a-z_]{1,64}',ex.kind):reason+='（'+ex.kind+'）'
+            self.control_reply(owner,'本次试验已停止（'+reason+'）。不会自动重发。'+('\n未发送车辆指令；仍在车旁时重新发送 /control。' if retry else ''))
     def handle(self,update):
         callback=update.get('callback_query')
         if isinstance(callback,dict):
