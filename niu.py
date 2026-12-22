@@ -27,7 +27,7 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-VERSION = '0.3.0-rc13a'
+VERSION = '0.3.0-rc14'
 ROOT = Path(os.environ.get('NIU_ROOT', Path(__file__).resolve().parent))
 CFG = ROOT / 'config' / 'config.json'
 DATA = ROOT / 'data'
@@ -287,7 +287,7 @@ class Niu:
         due=max(deadline-AUTO_REFRESH_MARGIN,(self.last_refresh_at or 0)+AUTO_REFRESH_MIN_INTERVAL)
         return due if due<deadline else None
     def query(self,path,params=None):
-        if path not in ('/v5/scooter/list','/v5/scooter/motor_data/index_info'):
+        if path not in READ_ENDPOINTS:
             raise APIError('endpoint_not_allowed')
         if time.monotonic()<self.read_after:raise APIError('cloud_read_paused')
         if not self.token or time.monotonic()>=self.expires: self.login()
@@ -334,6 +334,15 @@ class Niu:
     def snapshot(self):
         sn,v=self.owner_vehicle()
         return self.snapshot_for(sn,v)
+
+    def read_report(self,action):
+        path=REPORT_ENDPOINTS.get(action)
+        if path is None:raise APIError('endpoint_not_allowed')
+        sn,v=self.owner_vehicle()
+        try:data=self.query(path,{'sn':sn})
+        except APIError as ex:
+            ex.endpoint=path;raise
+        return {'model':v.get('sku_name'),'data':data,'queried_at':utc_now()}
 
 def numeric(v):
     if type(v) in (int,float) and math.isfinite(v): return v
@@ -407,11 +416,12 @@ def age_text(queried_at,uploaded_at):
 
 MENU={'inline_keyboard':[
     [{'text':'🔄 车况刷新','callback_data':'status'},{'text':'📍 车辆定位','callback_data':'location'}],
-    [{'text':'🔋 电池详情','callback_data':'battery'},{'text':'📅 智能服务','callback_data':'service'}],
+    [{'text':'🔋 电池详情','callback_data':'battery'},{'text':'💚 电池健康','callback_data':'battery_health'}],
+    [{'text':'📊 骑行统计','callback_data':'ride_stats'},{'text':'📅 智能服务','callback_data':'service'}],
     [{'text':'📋 完整车况','callback_data':'details'},{'text':'🏠 返回主页','callback_data':'home'}],
     [{'text':'⚙️ 服务状态','callback_data':'health'},{'text':'🔑 控车试验','callback_data':'control'}],
 ]}
-COMMANDS={'/start':'home','/status':'status','/location':'location','/battery':'battery','/service':'service','/details':'details','/health':'health','/control':'control','/trial':'trial'}
+COMMANDS={'/start':'home','/status':'status','/location':'location','/battery':'battery','/battery_health':'battery_health','/ride_stats':'ride_stats','/service':'service','/details':'details','/health':'health','/control':'control','/trial':'trial'}
 ACTIONS=frozenset(COMMANDS.values())
 
 def format_panel(s):
@@ -421,6 +431,72 @@ def format_panel(s):
 def format_battery(s):
     m=s['data']; ctrl=numeric(m.get('centreCtrlBattery')); ctrl_text=f'{ctrl}%' if ctrl is not None and 0<=ctrl<=100 else '未知'
     return '\n'.join(['🔋 电池详情','车辆：'+text_value(s.get('model')),'动力电池：'+battery_soc(m),'中控电池：'+ctrl_text,'充电：'+boolean(m.get('isCharging'),'是','否'),'估算续航：'+number(m.get('estimatedMileage'))+' km（云端值）','上报：'+local_time(m.get('infoTimestamp')),'数据年龄：'+age_text(s.get('queried_at'),m.get('infoTimestamp')),'本版未验证电压、电流或电池容量字段。'])
+
+def report_num(value,unit='',minimum=0,maximum=1e12,integer=False):
+    """Only bounded numeric values; zero is a value, empty is not."""
+    if isinstance(value,str) and len(value)>32:return '暂无数据'
+    try:n=numeric(value)
+    except (OverflowError,ValueError):n=None
+    if n is None or not minimum<=n<=maximum or (integer and n!=int(n)):return '暂无数据'
+    return str(n)+unit
+
+def report_footer(s):
+    return ['查询时间：'+local_time(s.get('queried_at'))+'（北京时间）','云端值；接口无已验证的电池/统计上报时间，不代表实时测量。']
+
+def format_battery_report(s):
+    m=s['data'];lines=['🔋 电池详情','车辆：'+text_value(s.get('model'))]
+    found=False
+    for slot in ('A','B'):
+        b=m.get('battery'+slot)
+        if not isinstance(b,dict):continue
+        found=True
+        connected=boolean(b.get('is_connected'),'yes','no')
+        lines.append(slot+'仓：'+{'yes':'已连接','no':'未连接','未知':'连接状态未知'}[connected])
+        if connected!='yes':
+            lines.append('  无已验证的联网电池数据');continue
+        lines.extend(['  电量：'+report_num(b.get('battery_charging'),'%',maximum=100),
+            '  温度：'+report_num(b.get('battery_temperature'),'°C',minimum=-80,maximum=150),
+            '  充电循环（云端值）：'+report_num(b.get('battery_cycle'),' 次',integer=True),
+            '  电池里程原始值：'+report_num(b.get('battery_total_mileage'),integer=True)])
+    if not found:lines.append('暂无电池仓数据')
+    lines.extend(['中控电量：'+report_num(m.get('slave_battery_charging'),'%',maximum=100),
+        '动态续航：'+report_num(m.get('dynamic_estimated_mileage'),' km',maximum=10000),
+        '标准续航：'+report_num(m.get('standard_estimated_mileage'),' km',maximum=10000),
+        '充电状态请查看车况；电池里程、耗电统计单位待核实。暂不显示实际电压、电流、功率或容量。'])
+    return '\n'.join(lines+report_footer(s))
+
+def format_battery_health(s):
+    lines=['💚 电池健康','车辆：'+text_value(s.get('model'))]
+    b=s['data'].get('batteries');found=False
+    if isinstance(b,dict):
+        for slot in ('A','B'):
+            v=b.get('compartment'+slot)
+            if not isinstance(v,dict):continue
+            found=True;connected=boolean(v.get('isConnected'),'yes','no')
+            lines.append(slot+'仓：'+{'yes':'已连接','no':'未连接','未知':'连接状态未知'}[connected])
+            if connected!='yes':
+                lines.append('  无已验证的联网电池数据');continue
+            lines.append('  健康度（云端值）：'+report_num(v.get('gradeBattery'),'%',maximum=100))
+            for key,label in (('faults','故障记录'),('healthRecords','健康记录')):
+                entries=v.get(key)
+                lines.append('  '+label+'：'+(str(len(entries))+' 条（仅云端返回数量）' if isinstance(entries,list) else '暂无数据'))
+    if not found:lines.append('暂无电池健康数据')
+    lines.append('健康度及空故障列表不代表蚂蚁保护板的实测健康状态或无故障。')
+    return '\n'.join(lines+report_footer(s))
+
+def format_ride_stats(s):
+    lines=['📊 骑行统计','车辆：'+text_value(s.get('model'))]
+    items=s['data'].get('items')
+    # Match only recognized data fields, not position or unrelated configuration/credential cards.
+    cards=[i['datas'] for i in items if isinstance(i,dict) and isinstance(i.get('datas'),dict)] if isinstance(items,list) else []
+    for key,label in (('mileage','骑行距离'),('mileage_total','累计里程'),('time','骑行时长'),
+                      ('energy','耗电量'),('energy_mile','单位里程耗电'),('energy_use','耗电统计'),('energy_use_mile','单位里程耗电统计')):
+        matches=[c[key] for c in cards if key in c]
+        lines.append(label+'：'+(report_num(matches[0]) if len(matches)==1 else '暂无数据'))
+    lines.append('以上为云端原始统计值；单位、统计周期及零值语义尚未实车核对，不换算成 km、分钟或 Wh。')
+    return '\n'.join(lines+report_footer(s))
+
+REPORT_FORMATTERS={'battery':format_battery_report,'battery_health':format_battery_health,'ride_stats':format_ride_stats}
 
 def format_service(s):
     v=s.get('expire_time'); parsed=parse_time(v)
@@ -462,7 +538,16 @@ PROBE_INTERVAL=1800
 FAILURE_RETRY=300
 READ_RETRY_STEPS=(30,60,120,240,300)
 HTTP5XX_RETRY_STEPS=READ_RETRY_STEPS+(600,1800,3600)
-READ_ENDPOINTS={'/v5/scooter/list':'车辆列表','/v5/scooter/motor_data/index_info':'车辆状态'}
+REPORT_ENDPOINTS={
+    'battery':'/v5/service/battery/get_battery_info',
+    'battery_health':'/v3/motor_data/battery_info/health',
+    'ride_stats':'/v5/car_condition/info',
+}
+READ_ENDPOINTS={'/v5/scooter/list':'车辆列表','/v5/scooter/motor_data/index_info':'车辆状态',
+    REPORT_ENDPOINTS['battery']:'电池详情',REPORT_ENDPOINTS['battery_health']:'电池健康',
+    REPORT_ENDPOINTS['ride_stats']:'骑行统计'}
+REPORT_CACHE_SECONDS=60
+REPORT_FAILURE_SECONDS=300
 
 def read_retry_steps(kind,status=None):
     return HTTP5XX_RETRY_STEPS if kind=='http_error' and type(status) is int and 500<=status<=599 else READ_RETRY_STEPS
@@ -486,6 +571,7 @@ class Bot:
     def __init__(self,c,store,auth_cache=None,auto_refresh=False):
         self.auto_refresh=auto_refresh;self.c=c; self.store=store; self.niu=Niu(c,auth_cache); self.url='https://api.telegram.org/bot'+c['telegram_token']+'/'
         self.offset=store.get('offset'); self.last_query=0; self.cache=None
+        self.report_cache={};self.report_retry={}
         self.control_session=secrets.token_hex(12);self.resolve_prompt=None
         self.next_probe=0;self.retry_after=0;self.started=utc_now();self.alert_retry={};self.verified=False;self.read_failure_streak=0
         previous=store.get('cloud_health')
@@ -508,7 +594,7 @@ class Bot:
             return 'manual_authorization_required'
         return None
     def mark_failure(self,kind,status=None,endpoint=None):
-        self.cache=None;self.verified=False
+        self.cache=None;self.report_cache.clear();self.verified=False
         record={'state':kind,'checked_at':utc_now()}
         if type(status) is int:record['status']=status
         if endpoint in READ_ENDPOINTS:record['endpoint']=endpoint
@@ -549,6 +635,31 @@ class Bot:
             except APIError as ex:self.mark_failure(ex.kind,ex.status,ex.endpoint);raise
             self.mark_success()
         return self.cache
+    def report_panel(self,action):
+        # User-initiated optional reads only; no extra heartbeat requests.
+        if action not in REPORT_ENDPOINTS:raise APIError('endpoint_not_allowed')
+        problem=self.auth_problem()
+        if problem:
+            self.mark_failure(problem);raise APIError(problem)
+        now=time.monotonic()
+        if now<self.retry_after:raise APIError('cloud_retry_wait')
+        if now<self.report_retry.get(action,0):raise APIError('report_retry_wait')
+        cached=self.report_cache.get(action)
+        if cached and now-cached[0]<REPORT_CACHE_SECONDS:return cached[1]
+        self.report_cache.pop(action,None)
+        try:report=self.niu.read_report(action)
+        except APIError as ex:
+            if ex.kind in AUTH_ALERTS or ex.endpoint!=REPORT_ENDPOINTS[action]:
+                self.mark_failure(ex.kind,ex.status,ex.endpoint)
+            else:
+                # Optional endpoint errors must not disable ordinary status or alter control state.
+                self.report_retry[action]=time.monotonic()+REPORT_FAILURE_SECONDS
+                LOG.warning('扩展只读查询失败：%s (%s)，接口 %s',ex.kind,ex.status if type(ex.status) is int else '-',READ_ENDPOINTS[ex.endpoint])
+            raise
+        out=REPORT_FORMATTERS[action](report)
+        self.report_retry.pop(action,None)
+        self.report_cache[action]=(time.monotonic(),out)
+        return out
     def maybe_auto_refresh(self):
         due=self.niu.auto_refresh_at() if self.auto_refresh else None
         now=time.monotonic()
@@ -557,7 +668,7 @@ class Bot:
         try:self.niu.owner_vehicle()
         except APIError as ex:self.mark_failure(ex.kind,ex.status,ex.endpoint);return True
         # Discard cached vehicle response from previous auth generation.
-        self.cache=None;self.verified=False
+        self.cache=None;self.report_cache.clear();self.verified=False
         self.niu.allow_refresh=True
         try:self.niu.refresh_once()
         except APIError as ex:
@@ -668,16 +779,20 @@ class Bot:
         if action=='trial':self.reply_panel(chat_id,trial_details(self.store.get('last_trial')),msg);return
         loc=None
         try:
-            snap=self.snapshot()
-            if action=='location':
-                loc=location_info(snap)
-                out=loc[0] if loc else '📍 暂无有效定位或 GPS 时间，未发送地图。'
-            elif action=='battery':out=format_battery(snap)
-            elif action=='service':out=format_service(snap)
-            elif action=='details':out=format_status(snap)
-            else:out=format_panel(snap)
+            if action in REPORT_ENDPOINTS:out=self.report_panel(action)
+            else:
+                snap=self.snapshot()
+                if action=='location':
+                    loc=location_info(snap)
+                    out=loc[0] if loc else '📍 暂无有效定位或 GPS 时间，未发送地图。'
+                elif action=='service':out=format_service(snap)
+                elif action=='details':out=format_status(snap)
+                else:out=format_panel(snap)
         except APIError as ex:
             if ex.kind=='cloud_retry_wait':out='云端暂时无法读取，约 '+str(math.ceil(max(0,self.retry_after-time.monotonic())))+' 秒后恢复查询尝试。'
+            elif ex.kind=='report_retry_wait':out=READ_ENDPOINTS[REPORT_ENDPOINTS[action]]+'暂时无法读取，约 '+str(math.ceil(max(0,self.report_retry.get(action,0)-time.monotonic())))+' 秒后可主动查询。其他功能不受此扩展接口退避影响。'
+            elif action in REPORT_ENDPOINTS and ex.kind not in AUTH_ALERTS:
+                out=READ_ENDPOINTS[REPORT_ENDPOINTS[action]]+'暂时无法获取（'+read_error_label(ex.kind,ex.status)+'）。请稍后再试；基础车况可通过 /status 查询。'
             else:out=AUTH_ALERTS.get(ex.kind,'暂时无法查询车辆（'+read_error_label(ex.kind,ex.status)+'）。请稍后再试。')
         self.reply_panel(chat_id,out,None if loc else msg)
         if loc:self.api('sendLocation',{'chat_id':chat_id,'latitude':loc[1],'longitude':loc[2]})

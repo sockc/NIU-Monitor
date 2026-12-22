@@ -104,8 +104,9 @@ class TelegramMenuTest(unittest.TestCase):
             self.bot.handle(self.msg());method,params=api.call_args.args
             self.assertEqual(method,'sendMessage');self.assertEqual(params['chat_id'],42);self.assertEqual(params['reply_markup'],niu.MENU);self.assertIn('49%',params['text']);self.assertIn(niu.VERSION,params['text'])
     def test_callback_ack_and_edit(self):
-        with patch.object(self.bot,'snapshot',return_value=self.snap),patch.object(self.bot,'api') as api:
+        with patch.object(self.bot,'report_panel',return_value='电池详情') as report,patch.object(self.bot,'snapshot') as snap,patch.object(self.bot,'api') as api:
             self.bot.handle(self.cb('battery'));self.assertEqual([x.args[0] for x in api.call_args_list],['answerCallbackQuery','editMessageText']);self.assertIn('电池详情',api.call_args.args[1]['text'])
+            report.assert_called_once_with('battery');snap.assert_not_called()
     def test_callback_rejects_nonowner_and_group_and_unknown_action(self):
         with patch.object(self.bot,'snapshot') as snap,patch.object(self.bot,'api') as api:
             for cb in (self.cb('location',99),self.cb('location',42,'group'),self.cb('unlock'),self.cb('location',43)):
@@ -125,6 +126,105 @@ class TelegramMenuTest(unittest.TestCase):
             s=dict(self.snap,data=dict(self.snap['data'],gpsTimestamp=ts));self.assertIsNone(niu.location_info(s))
     def test_readonly_path_gate_unchanged(self):
         self.assertNotIn('unlock',niu.ACTIONS); self.assertNotIn('lock',niu.ACTIONS)
+
+class BatteryReportTest(unittest.TestCase):
+    def setUp(self):
+        self.report={'model':'FX','queried_at':'2026-12-23T00:00:00+00:00','data':{
+            'batteryA':{'is_connected':True,'battery_charging':87,'battery_cycle':'0','battery_temperature':16,
+                'bms_rated_vlt':'','bms_bat_to_cap':'','battery_total_mileage':4091695,'bmsId':'private-battery'},
+            'battery_temperature_show':False,'battery_cycle_show':False,'slave_battery_charging':100,
+            'dynamic_estimated_mileage':'76','standard_estimated_mileage':'56'}}
+        self.temp=tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup)
+        self.store=niu.Store(Path(self.temp.name)/'db');self.addCleanup(self.store.close)
+        self.bot=niu.Bot(C,self.store);self.bot.niu.token='test';self.bot.niu.expires=niu.time.monotonic()+3600
+
+    def test_extended_battery_real_shape(self):
+        out=niu.format_battery_report(self.report)
+        for s in ('电量：87%','温度：16°C','充电循环（云端值）：0 次','动态续航：76 km','标准续航：56 km','中控电量：100%','2026-12-23 08:00:00','电池里程原始值：4091695'):
+            self.assertIn(s,out)
+        self.assertNotIn('private-battery',out)
+        self.assertNotIn('0 V',out)
+        self.assertNotIn('0 Ah',out)
+
+    def test_empty_and_disconnected_are_not_zero(self):
+        report=dict(self.report,data={'batteryA':{'is_connected':True,'battery_charging':'','battery_temperature':None,'battery_cycle':False},'batteryB':{'is_connected':False,'battery_charging':50}})
+        out=niu.format_battery_report(report)
+        self.assertIn('电量：暂无数据',out);self.assertIn('温度：暂无数据',out)
+        self.assertIn('充电循环（云端值）：暂无数据',out);self.assertIn('B仓：未连接',out)
+        self.assertNotIn('50%',out)
+        self.assertEqual(niu.report_num(10**500),'暂无数据')
+        self.assertEqual(niu.report_num(0,'%',maximum=100),'0%')
+        self.assertEqual(niu.report_num(101,'%',maximum=100),'暂无数据')
+
+    def test_health_counts_not_no_fault_claim(self):
+        report=dict(self.report,data={'batteries':{'compartmentA':{'isConnected':True,'gradeBattery':'100','faults':[],'healthRecords':[{'detail':'private'}]}}})
+        out=niu.format_battery_health(report)
+        self.assertIn('健康度（云端值）：100%',out);self.assertIn('故障记录：0 条',out)
+        self.assertIn('健康记录：1 条',out);self.assertNotIn('private',out)
+        self.assertIn('不代表',out)
+        out=niu.format_battery_health(dict(report,data={'batteries':{'compartmentA':{'isConnected':True}}}))
+        self.assertIn('故障记录：暂无数据',out);self.assertIn('健康度（云端值）：暂无数据',out)
+
+    def test_stats_match_fields_only_no_unverified_units(self):
+        report=dict(self.report,data={'items':[{'datas':{'passwd':'secret','nfc':2}}, {'datas':{'energy':0,'energy_use':12}},None,{'datas':{'mileage':2185,'mileage_total':4091695,'time':285}}]})
+        out=niu.format_ride_stats(report)
+        for s in ('骑行距离：2185','累计里程：4091695','骑行时长：285','耗电量：0','耗电统计：12','单位里程耗电：暂无数据','原始统计值'):
+            self.assertIn(s,out)
+        self.assertNotIn('secret',out);self.assertNotIn('nfc',out)
+        report['data']['items'].append({'datas':{'mileage':99}})
+        self.assertIn('骑行距离：暂无数据',niu.format_ride_stats(report))
+
+    @patch('niu.http')
+    def test_report_exact_get_owner_and_cache(self,http):
+        http.side_effect=[{'status':0,'data':{'items':[{'sn_id':'own','isMaster':True,'sku_name':'FX'}]}},{'status':0,'data':self.report['data']}]
+        first=self.bot.report_panel('battery');self.assertEqual(first,self.bot.report_panel('battery'))
+        self.assertEqual(http.call_count,2)
+        self.assertEqual(http.call_args.args[0],'https://app-api.niu.com/v5/service/battery/get_battery_info?sn=own')
+        self.assertNotIn('method',http.call_args.kwargs)
+        self.assertIn('87%',first)
+        self.assertIsNone(self.store.get('cloud_health'))
+        self.bot.niu.expires=0
+        with self.assertRaisesRegex(niu.APIError,'manual_authorization_required'):self.bot.report_panel('battery')
+        self.assertEqual(http.call_count,2)
+
+    @patch('niu.http')
+    def test_all_report_routes_and_owner_denial(self,http):
+        for action,path in niu.REPORT_ENDPOINTS.items():
+            http.reset_mock()
+            http.side_effect=[{'status':0,'data':{'items':[{'sn_id':'own','isMaster':True}]}},{'status':0,'data':{}}]
+            self.bot.niu.read_report(action)
+            self.assertEqual(http.call_args.args[0],'https://app-api.niu.com'+path+'?sn=own')
+        http.reset_mock();http.side_effect=[{'status':0,'data':{'items':[{'sn_id':'other','isMaster':False}]}}]
+        with self.assertRaisesRegex(niu.APIError,'owner_required'):self.bot.niu.read_report('battery')
+        self.assertEqual(http.call_count,1)
+
+    @patch('niu.http')
+    def test_optional_failure_isolated_no_retry(self,http):
+        owner={'status':0,'data':{'items':[{'sn_id':'own','isMaster':True}]}}
+        http.side_effect=[owner,niu.APIError('http_error',500),owner,{'status':0,'data':{'isConnected':True}}]
+        with self.assertRaisesRegex(niu.APIError,'http_error'):self.bot.report_panel('battery')
+        with self.assertRaisesRegex(niu.APIError,'report_retry_wait'):self.bot.report_panel('battery')
+        self.assertEqual(http.call_count,2);self.assertEqual(self.bot.retry_after,0)
+        self.assertIsNone(self.store.get('cloud_health'))
+        self.assertTrue(self.bot.snapshot()['data']['isConnected']);self.assertEqual(http.call_count,4)
+
+    @patch('niu.http')
+    def test_optional_auth_rejection_global(self,http):
+        http.side_effect=[{'status':0,'data':{'items':[{'sn_id':'own','isMaster':True}]}},niu.APIError('http_error',403)]
+        with self.assertRaisesRegex(niu.APIError,'cloud_access_restricted'):self.bot.report_panel('battery')
+        self.assertEqual(self.store.get('cloud_health')['state'],'cloud_access_restricted')
+        self.assertEqual(len(self.bot.report_cache),0);self.assertIsNone(self.bot.niu.token)
+        with self.assertRaises(niu.APIError):self.bot.snapshot()
+        self.assertEqual(http.call_count,2)
+
+    @patch('niu.http')
+    def test_no_optional_poll_or_unauthorized_access(self,http):
+        for cmd in ('/battery','/battery_health','/ride_stats'):
+            self.bot.handle({'message':{'chat':{'id':99,'type':'private'},'from':{'id':99},'text':cmd}})
+            self.bot.handle({'message':{'chat':{'id':42,'type':'group'},'from':{'id':42},'text':cmd}})
+        self.bot.next_probe=niu.time.monotonic()+100
+        self.bot.heartbeat()
+        http.assert_not_called()
 
 class TrialTest(unittest.TestCase):
     def setUp(self):
