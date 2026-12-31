@@ -1,0 +1,7 @@
+# Explicit opt-in. Only host loopback is published; configure a TLS reverse proxy or VPN.
+services:
+  niu:
+    environment:
+      NIU_DASH_READ_PORT: "8787"
+    ports:
+      - "127.0.0.1:8787:8787"

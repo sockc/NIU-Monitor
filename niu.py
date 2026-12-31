@@ -4,6 +4,10 @@ import contextlib
 import datetime as dt
 import fcntl
 import getpass
+import hmac
+import queue
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hashlib
 import json
 import logging
@@ -330,7 +334,7 @@ class Niu:
         try:m=self.query('/v5/scooter/motor_data/index_info',{'sn':sn})
         except APIError as ex:
             ex.endpoint='/v5/scooter/motor_data/index_info';raise
-        return {'model':v.get('sku_name'), 'name':v.get('scooter_name'),'expire_time':v.get('expire_time'),'data':m,'queried_at':dt.datetime.now(dt.timezone.utc).isoformat()}
+        return {'model':v.get('sku_name'), 'name':v.get('scooter_name'),'expire_time':v.get('expire_time'),'data':m,'queried_at':dt.datetime.now(dt.timezone.utc).isoformat(),'vehicle_key':vehicle_digest(sn)}
     def snapshot(self):
         sn,v=self.owner_vehicle()
         return self.snapshot_for(sn,v)
@@ -566,6 +570,115 @@ AUTH_ALERTS={
 }
 
 def utc_now():return dt.datetime.now(dt.timezone.utc).isoformat()
+
+# Optional MotoDash read-only bridge. One bounded queue, consumed ONLY by the
+# existing Bot main loop, so auth cache/SQLite/token refresh never race a second client.
+DASH_PATH='/motodash/v1/status'
+def dash_status(s, token):
+    m=s.get('data')
+    key=s.get('vehicle_key')
+    if not isinstance(m,dict) or not isinstance(key,str) or not re.fullmatch(r'[0-9a-f]{64}',key):raise APIError('vehicle_missing')
+    def flag(v):
+        t=boolean(v,'yes','no')
+        return True if t=='yes' else False if t=='no' else None
+    def value(v,lo=0,hi=None):
+        n=numeric(v)
+        return n if n is not None and n>=lo and (hi is None or n<=hi) else None
+    def ms(v):
+        t=parse_time(v)
+        return int(t.timestamp()*1000) if t else None
+    queried=ms(s.get('queried_at'))
+    if queried is None:raise APIError('invalid_data')
+    reported=ms(m.get('infoTimestamp'))
+    if reported is not None and not 0<reported<=queried:reported=None
+    compartments={}
+    batteries=m.get('batteries')
+    for slot in ('A','B'):
+        v=batteries.get('compartment'+slot) if isinstance(batteries,dict) else None
+        if not isinstance(v,dict):continue
+        connected=flag(v.get('isConnected'))
+        compartments[slot]={'connected':connected,'soc':value(v.get('batteryCharging',v.get('batteryCharge')),0,100) if connected is True else None}
+    return {'schema':1,'vehicle':hmac.new(token.encode(),key.encode(),hashlib.sha256).hexdigest(),
+        'model':text_value(s.get('model')), 'reportedAt':reported,'queriedAt':queried,
+        'online':flag(m.get('isConnected')),'acc':flag(m.get('isAccOn')),'locked':flag(m.get('lockStatus')),
+        'charging':flag(m.get('isCharging')),'batteries':compartments,'controllerSoc':value(m.get('centreCtrlBattery'),0,100),
+        'rangeRaw':value(m.get('estimatedMileage')),
+        'frontPressureRaw':value(m.get('front_wheel_pressure'),.000001),
+        'rearPressureRaw':value(m.get('back_wheel_pressure'),.000001)}
+
+class DashReadBridge:
+    def __init__(self,token,port):
+        if not re.fullmatch(r'[A-Za-z0-9_-]{32,128}',token):raise ValueError('Dash 只读凭据格式错误')
+        self.token=token;self.port=port;self.pending=queue.Queue(maxsize=1);self.server=None;self.last=None
+    @classmethod
+    def configured(cls):
+        raw=os.environ.get('NIU_DASH_READ_PORT')
+        if not raw:return None
+        if not raw.isdigit() or not 1024<=int(raw)<=65535:raise ValueError('Dash 只读端口无效')
+        p=CFG.parent/'dash-read-token'
+        if p.is_symlink() or not p.is_file() or p.stat().st_mode & 0o077:raise ValueError('Dash 只读凭据必须为 0600 私有文件')
+        return cls(p.read_text().strip(),int(raw))
+    def start(self):
+        bridge=self
+        class Server(ThreadingHTTPServer):
+            daemon_threads=True
+            limiter=threading.BoundedSemaphore(4)
+            def process_request(self,request,addr):
+                if not self.limiter.acquire(False):self.shutdown_request(request);return
+                try:super().process_request(request,addr)
+                except BaseException:self.limiter.release();raise
+            def process_request_thread(self,request,addr):
+                try:super().process_request_thread(request,addr)
+                finally:self.limiter.release()
+            def handle_error(self,*_):pass
+        class Handler(BaseHTTPRequestHandler):
+            def setup(self):
+                self.request.settimeout(8);super().setup()
+            def log_message(self,*_):pass
+            def do_GET(self):
+                if self.path!=DASH_PATH:self.reply(404,{'error':'not_found'});return
+                expected='Bearer '+bridge.token
+                if not hmac.compare_digest(self.headers.get('Authorization',''),expected):
+                    self.reply(401,{'error':'bridge_auth'});return
+                job=(time.monotonic()+55,queue.Queue(maxsize=1))
+                try:bridge.pending.put_nowait(job)
+                except queue.Full:self.reply(429,{'error':'busy'},15);return
+                try:code,body,retry=job[1].get(timeout=56)
+                except queue.Empty:code,body,retry=503,{'error':'busy'},15
+                self.reply(code,body,retry)
+            def reply(self,code,body,retry=None):
+                try:
+                    raw=json.dumps(body,ensure_ascii=False,allow_nan=False).encode()
+                    self.send_response(code);self.send_header('Content-Type','application/json')
+                    self.send_header('Cache-Control','no-store');self.send_header('Content-Length',str(len(raw)))
+                    if retry:self.send_header('Retry-After',str(retry))
+                    self.end_headers();self.wfile.write(raw)
+                except OSError:pass
+        self.server=Server(('0.0.0.0',self.port),Handler)
+        threading.Thread(target=self.server.serve_forever,daemon=True,name='niu-dash-read').start()
+    def serve_one(self,bot):
+        try:deadline,result=self.pending.get_nowait()
+        except queue.Empty:return
+        if time.monotonic()>=deadline:return
+        try:
+            problem=bot.auth_problem()
+            if problem:raise APIError(problem)
+            if time.monotonic()<bot.retry_after:raise APIError('cloud_retry_wait')
+            now=time.monotonic()
+            # The app may request every 60s; shared bridge cache limits upstream
+            # requests to one per minute, while Telegram keeps its existing policy.
+            if self.last is None or now-self.last[0]>=60:
+                self.last=(now,dash_status(bot.snapshot(),self.token))
+            result.put_nowait((200,self.last[1],None))
+        except APIError as ex:
+            self.last=None
+            code=401 if ex.kind in ('manual_authorization_required','auth_expired','refresh_failed') else 403 if ex.kind in ('owner_required','cloud_access_restricted') else 429 if ex.kind in ('cloud_read_paused','cloud_rate_limited','query_cooldown','cloud_retry_wait') or ex.status==429 else 503
+            retry=max(15,min(3600,math.ceil(max(bot.retry_after,bot.niu.read_after)-time.monotonic()))) if code in (429,503) else None
+            result.put_nowait((code,{'error':'upstream_auth' if code in (401,403) else 'upstream_retry' if code==429 else 'upstream_unavailable'},retry))
+        except Exception:
+            self.last=None;result.put_nowait((503,{'error':'upstream_unavailable'},60))
+    def close(self):
+        if self.server:self.server.shutdown();self.server.server_close()
 
 class Bot:
     def __init__(self,c,store,auth_cache=None,auto_refresh=False):
@@ -927,15 +1040,23 @@ class Bot:
         cmd=msg.get('text','').strip().split(maxsplit=1)[0] if isinstance(msg.get('text'),str) and msg['text'].strip() else ''
         if cmd in COMMANDS:self.action(COMMANDS[cmd],msg['chat']['id'])
     def run(self):
+        bridge=DashReadBridge.configured()
+        if bridge:bridge.start()
+        try:self.run_loop(bridge)
+        finally:
+            if bridge:bridge.close()
+    def run_loop(self,bridge=None):
         self.api('getMe',{})
         LOG.info('Bot 验证成功，服务已启动；%s','现场控车菜单已启用' if any(menu_control_policy(self.store,self.niu,o) for o in self.c['owner_ids']) else '控制默认关闭，仅本地单次授权')
         delay=2
         while True:
             try:
+                if bridge:bridge.serve_one(self)
                 self.heartbeat()
                 p={'timeout':30,'allowed_updates':['message','callback_query']}
                 if self.offset is not None:p['offset']=self.offset
                 updates=self.api('getUpdates',p)
+                if bridge:bridge.serve_one(self)
                 if not isinstance(updates,list):raise APIError('invalid_updates')
                 for update in updates:
                     if not isinstance(update,dict) or type(update.get('update_id')) is not int:continue
