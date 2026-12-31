@@ -52,3 +52,23 @@ class DashReadTest(unittest.TestCase):
                 self.assertNotIn(b'aaaaaaaaaa',reply.read())
             worker.join();self.assertEqual(b.snapshot.call_count,1)
         finally:bridge.close()
+
+    def test_same_account_vehicle_isolation(self):
+        bridge=niu.DashReadBridge('x'*32,8787)
+        b=Mock();b.auth_problem.return_value=None;b.retry_after=0;b.niu.read_after=0
+        items=[{'sn_id':'first','isMaster':True,'sku_name':'FX'},{'sn_id':'second','isMaster':True,'sku_name':'N1'},{'sn_id':'not-owned','isMaster':False}]
+        b.niu.query.return_value={'items':items}
+        b.niu.snapshot_for.side_effect=lambda sn,v:{'vehicle_key':niu.vehicle_digest(sn),'queried_at':'2026-12-31T00:00:00Z','data':{'batteries':{'compartmentA':{'isConnected':True,'batteryCharging':80 if sn=='first' else 30}}}}
+        def call(path):
+            q=queue.Queue(1);bridge.pending.put((time.monotonic()+5,q,path));bridge.serve_one(b);return q.get_nowait()
+        code,listed,_=call(niu.DASH_LIST);self.assertEqual(code,200)
+        self.assertEqual(len(listed['vehicles']),2)
+        a,z=[item['vehicle'] for item in listed['vehicles']]
+        first=call(niu.DASH_PATH+'/'+a);self.assertEqual(first[1]['batteries']['A']['soc'],80)
+        self.assertEqual(call(niu.DASH_PATH+'/'+z)[0],429)
+        bridge.next_read=0
+        second=call(niu.DASH_PATH+'/'+z);self.assertEqual(second[1]['batteries']['A']['soc'],30)
+        self.assertEqual(call(niu.DASH_PATH+'/'+a)[1]['batteries']['A']['soc'],80)
+        bridge.next_read=0
+        self.assertEqual(call(niu.DASH_PATH+'/'+niu.dash_vehicle_id('not-owned','x'*32))[0],403)
+        self.assertEqual(b.niu.snapshot_for.call_count,2)

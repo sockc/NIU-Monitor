@@ -574,6 +574,8 @@ def utc_now():return dt.datetime.now(dt.timezone.utc).isoformat()
 # Optional MotoDash read-only bridge. One bounded queue, consumed ONLY by the
 # existing Bot main loop, so auth cache/SQLite/token refresh never race a second client.
 DASH_PATH='/motodash/v1/status'
+DASH_LIST='/motodash/v1/vehicles'
+def dash_vehicle_id(sn,token):return hmac.new(token.encode(),vehicle_digest(sn).encode(),hashlib.sha256).hexdigest()
 def dash_status(s, token):
     m=s.get('data')
     key=s.get('vehicle_key')
@@ -609,7 +611,7 @@ def dash_status(s, token):
 class DashReadBridge:
     def __init__(self,token,port):
         if not re.fullmatch(r'[A-Za-z0-9_-]{32,128}',token):raise ValueError('Dash 只读凭据格式错误')
-        self.token=token;self.port=port;self.pending=queue.Queue(maxsize=1);self.server=None;self.last=None
+        self.token=token;self.port=port;self.pending=queue.Queue(maxsize=1);self.server=None;self.last=None;self.vehicle_cache={};self.list_cache=None;self.next_read=0;self.list_selection_available=False
     @classmethod
     def configured(cls):
         raw=os.environ.get('NIU_DASH_READ_PORT')
@@ -636,11 +638,11 @@ class DashReadBridge:
                 self.request.settimeout(8);super().setup()
             def log_message(self,*_):pass
             def do_GET(self):
-                if self.path!=DASH_PATH:self.reply(404,{'error':'not_found'});return
+                if self.path!=DASH_PATH and self.path!=DASH_LIST and not re.fullmatch(DASH_PATH+r'/[a-f0-9]{64}',self.path):self.reply(404,{'error':'not_found'});return
                 expected='Bearer '+bridge.token
                 if not hmac.compare_digest(self.headers.get('Authorization',''),expected):
                     self.reply(401,{'error':'bridge_auth'});return
-                job=(time.monotonic()+55,queue.Queue(maxsize=1))
+                job=(time.monotonic()+55,queue.Queue(maxsize=1),self.path)
                 try:bridge.pending.put_nowait(job)
                 except queue.Full:self.reply(429,{'error':'busy'},15);return
                 try:code,body,retry=job[1].get(timeout=56)
@@ -657,7 +659,8 @@ class DashReadBridge:
         self.server=Server(('0.0.0.0',self.port),Handler)
         threading.Thread(target=self.server.serve_forever,daemon=True,name='niu-dash-read').start()
     def serve_one(self,bot):
-        try:deadline,result=self.pending.get_nowait()
+        try:
+            job=self.pending.get_nowait();deadline,result=job[:2];path=job[2] if len(job)>2 else DASH_PATH
         except queue.Empty:return
         if time.monotonic()>=deadline:return
         try:
@@ -667,16 +670,57 @@ class DashReadBridge:
             now=time.monotonic()
             # The app may request every 60s; shared bridge cache limits upstream
             # requests to one per minute, while Telegram keeps its existing policy.
-            if self.last is None or now-self.last[0]>=60:
-                self.last=(now,dash_status(bot.snapshot(),self.token))
-            result.put_nowait((200,self.last[1],None))
+            if path==DASH_PATH:
+                if self.last is None or now-self.last[0]>=60:
+                    self.last=(now,dash_status(bot.snapshot(),self.token))
+                result.put_nowait((200,self.last[1],None));return
+            if path==DASH_LIST and self.list_cache and now-self.list_cache[0]<60:
+                result.put_nowait((200,self.list_cache[1],None));return
+            target=path[len(DASH_PATH)+1:] if path!=DASH_LIST else None
+            cached=self.vehicle_cache.get(target)
+            if target and cached and now-cached[0]<60:
+                result.put_nowait((200,cached[1],None));return
+            # Limit aggregate reads across cars, not just per identity. A manual
+            # list followed by one selected status may bypass the short cooldown;
+            # the owner list is still revalidated before telemetry.
+            selection=target is not None and self.list_selection_available and self.list_cache is not None and now-self.list_cache[0]<60
+            if now<self.next_read and not selection:
+                result.put_nowait((429,{'error':'upstream_retry'},max(1,math.ceil(self.next_read-now))));return
+            self.next_read=now+15;self.list_selection_available=False
+            try:
+                items=bot.niu.query('/v5/scooter/list').get('items')
+                if not isinstance(items,list):raise APIError('invalid_data')
+                owned={}
+                for item in items:
+                    if not isinstance(item,dict) or item.get('isMaster') is not True:continue
+                    sn=item.get('sn_id') or item.get('sn')
+                    if not isinstance(sn,str) or not sn:continue
+                    key=dash_vehicle_id(sn,self.token)
+                    if key in owned:raise APIError('invalid_data')
+                    owned[key]=(sn,item)
+                if not owned or len(owned)>32:raise APIError('owner_required')
+                if path==DASH_LIST:
+                    data={'schema':1,'vehicles':[{'vehicle':key,'model':text_value(item.get('sku_name')),'name':text_value(item.get('scooter_name'))} for key,(_,item) in owned.items()]}
+                    self.list_cache=(now,data);self.list_selection_available=True;bot.mark_success()
+                    result.put_nowait((200,data,None));return
+                if target not in owned:
+                    self.vehicle_cache.pop(target,None);result.put_nowait((403,{'error':'vehicle_changed'},None));return
+                sn,item=owned[target]
+                data=dash_status(bot.niu.snapshot_for(sn,item),self.token)
+                if data['vehicle']!=target:raise APIError('owner_required')
+                self.vehicle_cache[target]=(now,data)
+                while len(self.vehicle_cache)>32:self.vehicle_cache.pop(next(iter(self.vehicle_cache)))
+                bot.mark_success()
+                result.put_nowait((200,data,None))
+            except APIError as ex:
+                bot.mark_failure(ex.kind,ex.status,ex.endpoint or '/v5/scooter/list');raise
         except APIError as ex:
-            self.last=None
+            self.last=None;self.vehicle_cache.clear();self.list_cache=None;self.list_selection_available=False
             code=401 if ex.kind in ('manual_authorization_required','auth_expired','refresh_failed') else 403 if ex.kind in ('owner_required','cloud_access_restricted') else 429 if ex.kind in ('cloud_read_paused','cloud_rate_limited','query_cooldown','cloud_retry_wait') or ex.status==429 else 503
             retry=max(15,min(3600,math.ceil(max(bot.retry_after,bot.niu.read_after)-time.monotonic()))) if code in (429,503) else None
             result.put_nowait((code,{'error':'upstream_auth' if code in (401,403) else 'upstream_retry' if code==429 else 'upstream_unavailable'},retry))
         except Exception:
-            self.last=None;result.put_nowait((503,{'error':'upstream_unavailable'},60))
+            self.last=None;self.vehicle_cache.clear();self.list_cache=None;result.put_nowait((503,{'error':'upstream_unavailable'},60))
     def close(self):
         if self.server:self.server.shutdown();self.server.server_close()
 
