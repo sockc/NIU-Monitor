@@ -32,7 +32,7 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-VERSION = '0.3.0-rc15.4-motodash-rc7.4'
+VERSION = '0.3.0-rc15.5-motodash-rc7.5.1'
 ROOT = Path(os.environ.get('NIU_ROOT', Path(__file__).resolve().parent))
 CFG = ROOT / 'config' / 'config.json'
 DATA = ROOT / 'data'
@@ -527,16 +527,41 @@ def format_battery_health(s):
     lines.append('健康度及空故障列表不代表蚂蚁保护板的实测健康状态或无故障。')
     return '\n'.join(lines+report_footer(s))
 
-def format_ride_stats(s):
-    lines=['📊 骑行统计','车辆：'+text_value(s.get('model'))]
-    items=s['data'].get('items')
-    # Match only recognized data fields, not position or unrelated configuration/credential cards.
+def ride_report_fields(report):
+    if not isinstance(report,dict) or not isinstance(report.get('data'),dict):return {}
+    items=report['data'].get('items')
     cards=[i['datas'] for i in items if isinstance(i,dict) and isinstance(i.get('datas'),dict)] if isinstance(items,list) else []
-    for key,label in (('mileage','骑行距离'),('mileage_total','累计里程'),('time','骑行时长'),
-                      ('energy','耗电量'),('energy_mile','单位里程耗电'),('energy_use','耗电统计'),('energy_use_mile','单位里程耗电统计')):
+    values={}
+    for key in RIDE_RAW_KEYS:
         matches=[c[key] for c in cards if key in c]
-        lines.append(label+'：'+(report_num(matches[0]) if len(matches)==1 else '暂无数据'))
-    lines.append('以上为云端原始统计值；单位、统计周期及零值语义尚未实车核对，不换算成 km、分钟或 Wh。')
+        if len(matches)!=1:continue
+        try:values[key]=numeric(matches[0])
+        except (ValueError,OverflowError):pass
+    return ride_raw_values(values)
+
+def ride_km_text(v):
+    from decimal import Decimal, ROUND_HALF_UP
+    if v is None:return '暂无数据'
+    km=(Decimal(str(v))/1000).quantize(Decimal('0.01'),rounding=ROUND_HALF_UP)
+    return format(km.normalize(),'f')+' km'
+
+def ride_time_seconds(v):
+    return int(v) if v is not None and 0<=v<=31536000 and v==int(v) else None
+
+def ride_time_text(v):
+    v=ride_time_seconds(v)
+    if v is None:return '暂无数据'
+    h,m=divmod(v,3600);m,sec=divmod(m,60)
+    return (f'{h}小时' if h else '')+f'{m}分{sec}秒'
+
+def format_ride_stats(s):
+    fields=ride_report_fields(s)
+    lines=['📊 骑行统计','车辆：'+text_value(s.get('model')),
+           '最近骑行距离：'+ride_km_text(fields.get('mileage')),
+           '累计里程：'+ride_km_text(fields.get('mileage_total')),
+           '最近骑行耗时：'+ride_time_text(fields.get('time'))]
+    # Energy fields are retained in the scoped raw cache, not interpreted as
+    # Ah/Wh or a real zero. Never fabricate daily mileage or average speed.
     return '\n'.join(lines+report_footer(s))
 
 REPORT_FORMATTERS={'battery':format_battery_report,'battery_health':format_battery_health,'ride_stats':format_ride_stats}
@@ -648,22 +673,22 @@ def dash_status(s, token):
         'rearPressureRaw':value(m.get('back_wheel_pressure'),.000001),**unknown_mileage()}
 
 def unknown_mileage():
-    # index_info/ride_stats units and daily reporting window have not been
-    # validated against the odometer. Never guess a conversion or period.
+    # Only owner-verified ride_stats meters/seconds are converted. The daily
+    # reporting window and energy fields remain unverified.
     return {'mileageTotalRaw':None,'mileageTodayRaw':None,'mileageTotalKm':None,'mileageTodayKm':None,
-            'mileageReportedAt':None,'mileageQueriedAt':None,'mileageProvenance':None}
+            'mileageReportedAt':None,'mileageQueriedAt':None,'mileageProvenance':None,
+            'lastRideDistanceM':None,'lastRideDurationSeconds':None}
 
 def ride_stats_total_projection(report):
     if not isinstance(report,dict) or not isinstance(report.get('data'),dict):return None
-    items=report['data'].get('items')
-    cards=[i['datas'] for i in items if isinstance(i,dict) and isinstance(i.get('datas'),dict)] if isinstance(items,list) else []
-    matches=[c['mileage_total'] for c in cards if 'mileage_total' in c]
-    if len(matches)!=1:return None
-    value=numeric(matches[0]);stamp=parse_time(report.get('queried_at'))
-    if value is None or value<0 or not stamp:return None
+    fields=ride_report_fields(report)
+    value=fields.get('mileage_total');stamp=parse_time(report.get('queried_at'))
+    if value is None or not stamp:return None
     queried=int(stamp.timestamp()*1000)
     if not 0<queried<=int(time.time()*1000):return None
-    return dict(unknown_mileage(),mileageTotalRaw=value,mileageQueriedAt=queried,mileageProvenance='ride_stats_raw')
+    return dict(unknown_mileage(),mileageTotalRaw=value,mileageTotalKm=value/1000,mileageQueriedAt=queried,mileageProvenance='ride_stats_raw',
+                lastRideDistanceM=fields.get('mileage') if fields.get('mileage',float('inf'))<=1e9 else None,
+                lastRideDurationSeconds=ride_time_seconds(fields.get('time')))
 
 RIDE_RAW_KEYS=('mileage','mileage_total','time','energy','energy_mile','energy_use','energy_use_mile')
 
@@ -679,8 +704,13 @@ def ride_raw_values(value):
 def cached_mileage_projection(value,now):
     if not isinstance(value,dict) or value.get('mileageProvenance')!='ride_stats_raw':return None
     raw=value.get('mileageTotalRaw');stamp=value.get('mileageQueriedAt')
-    if type(raw) not in (int,float) or not math.isfinite(raw) or raw<0 or type(stamp) is not int or not 0<stamp<=now:return None
-    return dict(unknown_mileage(),mileageTotalRaw=raw,mileageQueriedAt=stamp,mileageProvenance='ride_stats_raw')
+    if type(raw) not in (int,float) or not math.isfinite(raw) or not 0<=raw<=1e12 or type(stamp) is not int or not 0<stamp<=now:return None
+    # Re-derive from sanitized raw fields, including old RC7.4 cached reports.
+    fields=ride_raw_values(value.get('rideStatsRaw'))
+    distance=fields.get('mileage')
+    return dict(unknown_mileage(),mileageTotalRaw=raw,mileageTotalKm=raw/1000,mileageQueriedAt=stamp,mileageProvenance='ride_stats_raw',
+                lastRideDistanceM=distance if distance is not None and distance<=1e9 else None,
+                lastRideDurationSeconds=ride_time_seconds(fields.get('time')))
 
 # RC7.2 display cache: HTTP threads access only immutable projected
 # snapshots and bounded queues. All NIU reads, auth and SQLite writes remain
@@ -915,15 +945,7 @@ class DashDisplayCache:
         with self.cv:
             if not self.generation or key not in self.owners:return
             if projected:
-                items=report['data'].get('items',[])
-                cards=[i['datas'] for i in items if isinstance(i,dict) and isinstance(i.get('datas'),dict)] if isinstance(items,list) else []
-                fields={}
-                for field in RIDE_RAW_KEYS:
-                    matches=[c[field] for c in cards if field in c]
-                    if len(matches)==1:
-                        try:fields[field]=numeric(matches[0])
-                        except (ValueError,OverflowError):pass
-                self.mileage[key]=dict(projected,rideStatsRaw=ride_raw_values(fields))
+                self.mileage[key]=dict(projected,rideStatsRaw=ride_report_fields(report))
             else:self.mileage.pop(key,None)
             self.cv.notify_all()
         self.persist()

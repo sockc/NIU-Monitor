@@ -73,7 +73,7 @@ class FakeTransport:
                 'postion':{'lat':23.456,'lng':113.456},'authSecret':'private-upstream'}}
         if '/v5/car_condition/info' in url:
             with self.lock:self.ride_reads+=1
-            return {'status':0,'data':{'items':[{'datas':{'mileage_total':4687908,'mileage':1516}}]}}
+            return {'status':0,'data':{'items':[{'datas':{'mileage_total':4687908,'mileage':1516,'time':264,'energy':0,'energy_use':8,'energy_use_mile':13}}]}}
         if '/v5/cmd/creat' in url:
             with self.lock:self.writes.append(dict(payload))
             return {'status':0}
@@ -394,7 +394,7 @@ class Rc72FastBridgeTest(unittest.TestCase):
         self.assertEqual(self.fake.counts()[2],1)
         self.assertNotIn(A,r.bridge.display.post_control)
 
-    def test_explicit_ride_stats_raw_only_no_ordinary_mileage_request(self):
+    def test_explicit_ride_stats_confirmed_units_no_ordinary_mileage_request(self):
         r=self.start();r.warm(niu.DASH_LIST);status=r.warm(niu.DASH_PATH+'/'+A)
         self.assertIsNone(status['mileageTotalRaw'])
         self.assertEqual(self.fake.ride_reads,0)
@@ -408,7 +408,10 @@ class Rc72FastBridgeTest(unittest.TestCase):
         self.assertEqual(payload['mileageTotalRaw'],4687908)
         self.assertEqual(payload['mileageProvenance'],'ride_stats_raw')
         self.assertIsInstance(payload['mileageQueriedAt'],int)
-        for name in ('mileageTotalKm','mileageTodayKm','mileageTodayRaw','mileageReportedAt'):
+        self.assertEqual(payload['mileageTotalKm'],4687.908)
+        self.assertEqual(payload['lastRideDistanceM'],1516)
+        self.assertEqual(payload['lastRideDurationSeconds'],264)
+        for name in ('mileageTodayKm','mileageTodayRaw','mileageReportedAt'):
             self.assertIsNone(payload[name])
         self.assertEqual(payload['cachedAt'],status['cachedAt'])
         self.assertEqual(self.fake.counts()[1:],before[1:])
@@ -418,8 +421,10 @@ class Rc72FastBridgeTest(unittest.TestCase):
         r.bot.retry_after=time.monotonic()+3600
         historical=r.bridge.display.historical_ride_stats()
         self.assertIn('历史缓存',historical)
-        self.assertIn('累计里程：4687908',historical)
-        self.assertIn('骑行距离：1516',historical)
+        self.assertIn('累计里程：4687.91 km',historical)
+        self.assertIn('最近骑行距离：1.52 km',historical)
+        self.assertIn('最近骑行耗时：4分24秒',historical)
+        self.assertNotIn('耗电',historical)
         self.assertEqual(self.fake.ride_reads,0)
         self.assertNotIn('private-niu-token',historical)
         self.assertNotIn('private-a',historical)

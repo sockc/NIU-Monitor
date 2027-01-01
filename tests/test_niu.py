@@ -165,14 +165,14 @@ class BatteryReportTest(unittest.TestCase):
         out=niu.format_battery_health(dict(report,data={'batteries':{'compartmentA':{'isConnected':True}}}))
         self.assertIn('故障记录：暂无数据',out);self.assertIn('健康度（云端值）：暂无数据',out)
 
-    def test_stats_match_fields_only_no_unverified_units(self):
+    def test_stats_match_fields_and_confirmed_units(self):
         report=dict(self.report,data={'items':[{'datas':{'passwd':'secret','nfc':2}}, {'datas':{'energy':0,'energy_use':12}},None,{'datas':{'mileage':2185,'mileage_total':4091695,'time':285}}]})
         out=niu.format_ride_stats(report)
-        for s in ('骑行距离：2185','累计里程：4091695','骑行时长：285','耗电量：0','耗电统计：12','单位里程耗电：暂无数据','原始统计值'):
+        for s in ('最近骑行距离：2.19 km','累计里程：4091.7 km','最近骑行耗时：4分45秒'):
             self.assertIn(s,out)
-        self.assertNotIn('secret',out);self.assertNotIn('nfc',out)
+        self.assertNotIn('secret',out);self.assertNotIn('nfc',out);self.assertNotIn('耗电',out)
         report['data']['items'].append({'datas':{'mileage':99}})
-        self.assertIn('骑行距离：暂无数据',niu.format_ride_stats(report))
+        self.assertIn('最近骑行距离：暂无数据',niu.format_ride_stats(report))
 
     @patch('niu.http')
     def test_report_exact_get_owner_and_cache(self,http):
