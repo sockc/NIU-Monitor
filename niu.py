@@ -665,6 +665,17 @@ def ride_stats_total_projection(report):
     if not 0<queried<=int(time.time()*1000):return None
     return dict(unknown_mileage(),mileageTotalRaw=value,mileageQueriedAt=queried,mileageProvenance='ride_stats_raw')
 
+RIDE_RAW_KEYS=('mileage','mileage_total','time','energy','energy_mile','energy_use','energy_use_mile')
+
+def ride_raw_values(value):
+    # Bounded numeric projection only; no upstream cards or identifiers.
+    if not isinstance(value,dict):return {}
+    out={}
+    for k in RIDE_RAW_KEYS:
+        v=value.get(k)
+        if type(v) in (int,float) and 0<=v<=1e12 and math.isfinite(v):out[k]=v
+    return out
+
 def cached_mileage_projection(value,now):
     if not isinstance(value,dict) or value.get('mileageProvenance')!='ride_stats_raw':return None
     raw=value.get('mileageTotalRaw');stamp=value.get('mileageQueriedAt')
@@ -794,7 +805,7 @@ class DashDisplayCache:
             for key,entry in mileage.items():
                 if key not in ids:continue
                 projected=cached_mileage_projection(entry,now)
-                if projected:self.mileage[key]=projected
+                if projected:self.mileage[key]=dict(projected,rideStatsRaw=ride_raw_values(entry.get('rideStatsRaw')))
         statuses=saved.get('statuses')
         if not isinstance(statuses,dict):return
         for key,entry in statuses.items():
@@ -903,10 +914,33 @@ class DashDisplayCache:
         projected=ride_stats_total_projection(report)
         with self.cv:
             if not self.generation or key not in self.owners:return
-            if projected:self.mileage[key]=projected
+            if projected:
+                items=report['data'].get('items',[])
+                cards=[i['datas'] for i in items if isinstance(i,dict) and isinstance(i.get('datas'),dict)] if isinstance(items,list) else []
+                fields={}
+                for field in RIDE_RAW_KEYS:
+                    matches=[c[field] for c in cards if field in c]
+                    if len(matches)==1:
+                        try:fields[field]=numeric(matches[0])
+                        except (ValueError,OverflowError):pass
+                self.mileage[key]=dict(projected,rideStatsRaw=ride_raw_values(fields))
             else:self.mileage.pop(key,None)
             self.cv.notify_all()
         self.persist()
+    def historical_ride_stats(self):
+        # Display-only; scope must still match current credentials and default
+        # owned vehicle. Never use persisted statistics for safety admission.
+        if self.binding()!=self.generation or self.auth_transition:return None
+        with self.cv:
+            if not self.generation or self.default not in self.owners:return None
+            entry=self.mileage.get(self.default)
+            projection=cached_mileage_projection(entry,int(time.time()*1000))
+            if not projection:return None
+            fields=ride_raw_values(entry.get('rideStatsRaw'))
+            fields['mileage_total']=projection['mileageTotalRaw']
+            model=next((v['model'] for v in self.list_entry['payload']['vehicles'] if v['vehicle']==self.default),'') if self.list_entry else ''
+            stamp=dt.datetime.fromtimestamp(projection['mileageQueriedAt']/1000,dt.timezone.utc).isoformat()
+        return '历史缓存 · 云端暂未更新\n'+format_ride_stats({'model':model,'queried_at':stamp,'data':{'items':[{'datas':fields}]}})
     def schedule_after_control(self,value):
         # Observer fires once per actual command attempt, never prepare,
         # blocked commit, duplicate receipt or UI action. Read-only GET only.
@@ -1462,8 +1496,17 @@ class Bot:
         if problem:
             self.mark_failure(problem);raise APIError(problem)
         now=time.monotonic()
-        if now<self.retry_after:raise APIError('cloud_retry_wait')
-        if now<self.report_retry.get(action,0):raise APIError('report_retry_wait')
+        def historical():
+            bridge=getattr(self,'dash_bridge',None)
+            return bridge.display.historical_ride_stats() if action=='ride_stats' and bridge and bridge.display and not self.auth_problem() else None
+        if now<self.retry_after:
+            saved=historical()
+            if saved:return saved
+            raise APIError('cloud_retry_wait')
+        if now<self.report_retry.get(action,0):
+            saved=historical()
+            if saved:return saved
+            raise APIError('report_retry_wait')
         cached=self.report_cache.get(action)
         if cached and now-cached[0]<REPORT_CACHE_SECONDS:return cached[1]
         self.report_cache.pop(action,None)
@@ -1475,6 +1518,9 @@ class Bot:
                 # Optional endpoint errors must not disable ordinary status or alter control state.
                 self.report_retry[action]=time.monotonic()+REPORT_FAILURE_SECONDS
                 LOG.warning('扩展只读查询失败：%s (%s)，接口 %s',ex.kind,ex.status if type(ex.status) is int else '-',READ_ENDPOINTS[ex.endpoint])
+            if transient_read_error(ex.kind,ex.status):
+                saved=historical()
+                if saved:return saved
             raise
         out=REPORT_FORMATTERS[action](report)
         self.report_retry.pop(action,None)

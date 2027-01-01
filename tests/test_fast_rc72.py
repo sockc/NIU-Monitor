@@ -415,3 +415,11 @@ class Rc72FastBridgeTest(unittest.TestCase):
         r.close();self.runtime=None;self.fake=FakeTransport();r=self.start()
         self.assertEqual(r.http(niu.DASH_PATH+'/'+A)[1]['mileageTotalRaw'],4687908)
         self.assertEqual(self.fake.ride_reads,0)
+        r.bot.retry_after=time.monotonic()+3600
+        historical=r.bridge.display.historical_ride_stats()
+        self.assertIn('历史缓存',historical)
+        self.assertIn('累计里程：4687908',historical)
+        self.assertIn('骑行距离：1516',historical)
+        self.assertEqual(self.fake.ride_reads,0)
+        self.assertNotIn('private-niu-token',historical)
+        self.assertNotIn('private-a',historical)
