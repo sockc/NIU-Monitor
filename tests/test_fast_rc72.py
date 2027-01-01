@@ -27,7 +27,7 @@ class FakeTransport:
         self.lock=threading.Lock()
         self.items=[{'sn_id':SN_A,'isMaster':True,'sku_name':'FX 风速 A','scooter_name':'A'},
                     {'sn_id':SN_B,'isMaster':True,'sku_name':'FX 风速 B','scooter_name':'B'}]
-        self.owner_reads=0;self.status_reads=0;self.writes=[];self.poll_offsets=[];self.poll_timeouts=[]
+        self.owner_reads=0;self.status_reads=0;self.ride_reads=0;self.writes=[];self.poll_offsets=[];self.poll_timeouts=[]
         self.poll_entered=threading.Event();self.poll_release=threading.Event()
         self.status_entered=threading.Event();self.status_release=threading.Event()
         self.update_ready=threading.Event();self.update=None;self.duplicate=False;self.duplicate_sent=False
@@ -71,6 +71,9 @@ class FakeTransport:
             return {'status':0,'data':{'infoTimestamp':stamp,'isConnected':True,'isAccOn':False,'isCharging':False,
                 'lockStatus':True,'nowSpeed':0,'batteries':{'compartmentA':{'isConnected':True,'batteryCharging':83 if sn==SN_A else 42}},
                 'postion':{'lat':23.456,'lng':113.456},'authSecret':'private-upstream'}}
+        if '/v5/car_condition/info' in url:
+            with self.lock:self.ride_reads+=1
+            return {'status':0,'data':{'items':[{'datas':{'mileage_total':4687908,'mileage':1516}}]}}
         if '/v5/cmd/creat' in url:
             with self.lock:self.writes.append(dict(payload))
             return {'status':0}
@@ -351,3 +354,36 @@ class Rc72FastBridgeTest(unittest.TestCase):
         # Capability is updated at durable receipt commit without upstream.
         before=self.fake.counts();code,cap,_,_=r.http(path+'/capabilities',CONTROL)
         self.assertEqual(code,200);self.assertTrue(cap['blocked']);self.assertEqual(self.fake.counts(),before)
+
+        # Actual command attempt schedules one deferred read, no second wire.
+        self.assertIn(A,r.bridge.display.post_control)
+        with r.bridge.display.cv:
+            r.bridge.display.next_read=0
+            r.bridge.display.selection_available=True
+        r.bridge.wake.set()
+        self.wait_until(lambda:not r.bridge.display.pending and not r.bridge.display.active)
+        self.assertEqual(self.fake.counts()[1],before[1]+1)
+        self.assertEqual(self.fake.counts()[2],1)
+        self.assertNotIn(A,r.bridge.display.post_control)
+
+    def test_explicit_ride_stats_raw_only_no_ordinary_mileage_request(self):
+        r=self.start();r.warm(niu.DASH_LIST);status=r.warm(niu.DASH_PATH+'/'+A)
+        self.assertIsNone(status['mileageTotalRaw'])
+        self.assertEqual(self.fake.ride_reads,0)
+        before=self.fake.counts()
+        self.fake.update={'update_id':53,'message':{'from':{'id':42},'chat':{'id':42,'type':'private'},'text':'/ride_stats'}}
+        self.fake.update_ready.set()
+        self.wait_until(lambda:r.db_meta('offset')==54)
+        code,payload,_,_=r.http(niu.DASH_PATH+'/'+A)
+        self.assertEqual(code,200)
+        self.assertEqual(self.fake.ride_reads,1)
+        self.assertEqual(payload['mileageTotalRaw'],4687908)
+        self.assertEqual(payload['mileageProvenance'],'ride_stats_raw')
+        self.assertIsInstance(payload['mileageQueriedAt'],int)
+        for name in ('mileageTotalKm','mileageTodayKm','mileageTodayRaw','mileageReportedAt'):
+            self.assertIsNone(payload[name])
+        self.assertEqual(payload['cachedAt'],status['cachedAt'])
+        self.assertEqual(self.fake.counts()[1:],before[1:])
+        r.close();self.runtime=None;self.fake=FakeTransport();r=self.start()
+        self.assertEqual(r.http(niu.DASH_PATH+'/'+A)[1]['mileageTotalRaw'],4687908)
+        self.assertEqual(self.fake.ride_reads,0)

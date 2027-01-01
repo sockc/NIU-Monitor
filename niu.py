@@ -31,7 +31,7 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-VERSION = '0.3.0-rc15.2-motodash-rc7.2'
+VERSION = '0.3.0-rc15.3-motodash-rc7.3'
 ROOT = Path(os.environ.get('NIU_ROOT', Path(__file__).resolve().parent))
 CFG = ROOT / 'config' / 'config.json'
 DATA = ROOT / 'data'
@@ -343,8 +343,8 @@ class Niu:
                     if not attempt and self.allow_login:self.login();continue
                     if not self.allow_login:raise APIError('manual_authorization_required') from None
                 raise
-    def owner_vehicle(self):
-        try:items=self.query('/v5/scooter/list').get('items')
+    def owner_vehicle(self,*,timeout=None):
+        try:items=(self.query('/v5/scooter/list') if timeout is None else self.query('/v5/scooter/list',timeout=timeout)).get('items')
         except APIError as ex:
             ex.endpoint='/v5/scooter/list';raise
         if not isinstance(items,list) or self.c['vehicle_index']>=len(items): raise APIError('vehicle_missing')
@@ -371,7 +371,9 @@ class Niu:
         try:data=self.query(path,{'sn':sn})
         except APIError as ex:
             ex.endpoint=path;raise
-        return {'model':v.get('sku_name'),'data':data,'queried_at':utc_now()}
+        result={'model':v.get('sku_name'),'data':data,'queried_at':utc_now(),'vehicle_key':vehicle_digest(sn)}
+        if action=='ride_stats':self._observe('ride_stats',result)
+        return result
 
 def numeric(v):
     if type(v) in (int,float) and math.isfinite(v): return v
@@ -631,7 +633,31 @@ def dash_status(s, token):
         'charging':flag(m.get('isCharging')),'batteries':compartments,'controllerSoc':value(m.get('centreCtrlBattery'),0,100),
         'rangeRaw':value(m.get('estimatedMileage')),
         'frontPressureRaw':value(m.get('front_wheel_pressure'),.000001),
-        'rearPressureRaw':value(m.get('back_wheel_pressure'),.000001)}
+        'rearPressureRaw':value(m.get('back_wheel_pressure'),.000001),**unknown_mileage()}
+
+def unknown_mileage():
+    # index_info/ride_stats units and daily reporting window have not been
+    # validated against the odometer. Never guess a conversion or period.
+    return {'mileageTotalRaw':None,'mileageTodayRaw':None,'mileageTotalKm':None,'mileageTodayKm':None,
+            'mileageReportedAt':None,'mileageQueriedAt':None,'mileageProvenance':None}
+
+def ride_stats_total_projection(report):
+    if not isinstance(report,dict) or not isinstance(report.get('data'),dict):return None
+    items=report['data'].get('items')
+    cards=[i['datas'] for i in items if isinstance(i,dict) and isinstance(i.get('datas'),dict)] if isinstance(items,list) else []
+    matches=[c['mileage_total'] for c in cards if 'mileage_total' in c]
+    if len(matches)!=1:return None
+    value=numeric(matches[0]);stamp=parse_time(report.get('queried_at'))
+    if value is None or value<0 or not stamp:return None
+    queried=int(stamp.timestamp()*1000)
+    if not 0<queried<=int(time.time()*1000):return None
+    return dict(unknown_mileage(),mileageTotalRaw=value,mileageQueriedAt=queried,mileageProvenance='ride_stats_raw')
+
+def cached_mileage_projection(value,now):
+    if not isinstance(value,dict) or value.get('mileageProvenance')!='ride_stats_raw':return None
+    raw=value.get('mileageTotalRaw');stamp=value.get('mileageQueriedAt')
+    if type(raw) not in (int,float) or not math.isfinite(raw) or raw<0 or type(stamp) is not int or not 0<stamp<=now:return None
+    return dict(unknown_mileage(),mileageTotalRaw=raw,mileageQueriedAt=stamp,mileageProvenance='ride_stats_raw')
 
 # RC7.2 display cache: HTTP threads access only immutable projected
 # snapshots and bounded queues. All NIU reads, auth and SQLite writes remain
@@ -672,7 +698,7 @@ def dash_cache_status_projection(value,key,cached_at):
             'vehicleReportedAt':reported,'batteryReportedAt':battery_reported,'queriedAt':queried,
             'online':flag('online'),'acc':flag('acc'),'locked':flag('locked'),'charging':flag('charging'),
             'batteries':compartments,'controllerSoc':num('controllerSoc',0,100),'rangeRaw':num('rangeRaw'),
-            'frontPressureRaw':num('frontPressureRaw',.000001),'rearPressureRaw':num('rearPressureRaw',.000001)}
+            'frontPressureRaw':num('frontPressureRaw',.000001),'rearPressureRaw':num('rearPressureRaw',.000001),**unknown_mileage()}
 
 def dash_cache_owner_projection(items,token,index):
     # A structurally ambiguous list is not proof that prior ownership was
@@ -696,8 +722,8 @@ class DashDisplayCache:
         self.bridge=bridge;self.bot=bot
         self.cv=threading.Condition(threading.RLock())
         self.generation=None;self.expires=0;self.auth_transition=False
-        self.list_entry=None;self.default=None;self.owners=set();self.statuses={}
-        self.pending={};self.active=set();self.errors={};self.dirty=set()
+        self.list_entry=None;self.default=None;self.owners=set();self.statuses={};self.mileage={}
+        self.pending={};self.active=set();self.errors={};self.dirty=set();self.post_control=set()
         self.next_read=0;self.selection_available=False;self.control_view={}
         self.observing_refresh=False
         self.sync_auth(load=True)
@@ -720,8 +746,8 @@ class DashDisplayCache:
                 self.expires=self.bot.niu.expires if generation else 0
                 return
             self.generation=generation;self.expires=self.bot.niu.expires if generation else 0
-            self.list_entry=None;self.default=None;self.owners=set();self.statuses={}
-            self.pending.clear();self.active.clear();self.errors.clear();self.dirty.clear()
+            self.list_entry=None;self.default=None;self.owners=set();self.statuses={};self.mileage={}
+            self.pending.clear();self.active.clear();self.errors.clear();self.dirty.clear();self.post_control.clear()
             self.next_read=0;self.selection_available=False
             self.bot.cache=None;self.bot.last_query=0
             if load and generation:
@@ -750,6 +776,12 @@ class DashDisplayCache:
         self.owners=ids
         default=saved.get('default')
         self.default=default if isinstance(default,str) and default in ids else None
+        mileage=saved.get('mileage')
+        if isinstance(mileage,dict):
+            for key,entry in mileage.items():
+                if key not in ids:continue
+                projected=cached_mileage_projection(entry,now)
+                if projected:self.mileage[key]=projected
         statuses=saved.get('statuses')
         if not isinstance(statuses,dict):return
         for key,entry in statuses.items():
@@ -764,7 +796,7 @@ class DashDisplayCache:
         with self.cv:
             generation=self.generation
             data={'version':2,'binding':generation,'list':self.list_entry,'default':self.default,
-                  'statuses':dict(self.statuses)} if generation else None
+                  'statuses':dict(self.statuses),'mileage':dict(self.mileage)} if generation else None
         try:self.bot.store.set(DASH_CACHE_KEY,data)
         except (sqlite3.Error,ValueError,TypeError):LOG.warning('Local display cache persistence failed')
     def sync_control(self):
@@ -800,6 +832,10 @@ class DashDisplayCache:
             except APIError:pass
         elif kind=='status':
             self.accept_status(value)
+        elif kind=='control_attempt':
+            self.schedule_after_control(value)
+        elif kind=='ride_stats':
+            self.accept_mileage(value)
     def accept_owners(self,items):
         owned,default=dash_cache_owner_projection(items,self.bridge.token,self.bot.c.get('vehicle_index',0))
         stamp=int(time.time()*1000)
@@ -819,9 +855,11 @@ class DashDisplayCache:
             self.errors.pop(DASH_CACHE_LIST,None)
             for key in list(self.statuses):
                 if key not in self.owners:self.statuses.pop(key,None);self.dirty.discard(key)
+            for key in list(self.mileage):
+                if key not in self.owners:self.mileage.pop(key,None)
             for key in missing:
                 self.errors[key]=(403,'vehicle_changed',time.monotonic()+60)
-                self.pending.pop(key,None)
+                self.pending.pop(key,None);self.post_control.discard(key)
             # Error map bounded too; unknown arbitrary IDs cannot accumulate.
             self.trim_errors_locked()
             self.cv.notify_all()
@@ -836,12 +874,48 @@ class DashDisplayCache:
             if not self.generation or key not in self.owners:return False
             self.statuses[key]={'cachedAt':stamp,'payload':payload}
             self.dirty.discard(key);self.errors.pop(key,None)
-            self.pending.pop(key,None)
+            self.pending.pop(key,None);self.post_control.discard(key)
             if self.default==key:
                 self.errors.pop(DASH_CACHE_DEFAULT,None);self.pending.pop(DASH_CACHE_DEFAULT,None)
             self.cv.notify_all()
         self.persist()
         return True
+    def accept_mileage(self,report):
+        # Piggyback only a user-initiated already existing ride_stats query.
+        # Exact owner and account generation; no extra mileage API call.
+        digest=report.get('vehicle_key') if isinstance(report,dict) else None
+        if not isinstance(digest,str) or not re.fullmatch(r'[a-f0-9]{64}',digest):return
+        key=hmac.new(self.bridge.token.encode(),digest.encode(),hashlib.sha256).hexdigest()
+        projected=ride_stats_total_projection(report)
+        with self.cv:
+            if not self.generation or key not in self.owners:return
+            if projected:self.mileage[key]=projected
+            else:self.mileage.pop(key,None)
+            self.cv.notify_all()
+        self.persist()
+    def schedule_after_control(self,value):
+        # Observer fires once per actual command attempt, never prepare,
+        # blocked commit, duplicate receipt or UI action. Read-only GET only.
+        digest=value.get('vehicle_key') if isinstance(value,dict) else None
+        if not isinstance(digest,str) or not re.fullmatch(r'[a-f0-9]{64}',digest):return
+        key=hmac.new(self.bridge.token.encode(),digest.encode(),hashlib.sha256).hexdigest()
+        with self.cv:
+            if not self.generation or key not in self.owners:return
+            self.dirty.add(key)
+            # The same dispatcher owns commands and refreshes; coalesce any
+            # already queued status with this one bounded post-attempt read.
+            if key not in self.pending and key not in self.active:
+                if len(self.pending)>=DASH_REFRESH_QUEUE_LIMIT:
+                    optional=next((k for k in self.pending if k not in self.post_control),None)
+                    if optional is not None:self.pending.pop(optional,None)
+                    elif len(self.pending)>=DASH_REFRESH_QUEUE_LIMIT+1:return
+                self.pending[key]=time.monotonic()
+            if key in self.pending:
+                self.post_control.add(key)
+                # Fresh 60-second bound from actual attempt, no infinite retry.
+                self.pending[key]=time.monotonic()
+                self.next_read=max(self.next_read,time.monotonic()+15);self.selection_available=False
+                self.bridge.wake.set()
     def after_execute(self,vehicle,body):
         rid=body.get('request_id') if isinstance(body,dict) else None
         if not isinstance(rid,str) or not re.fullmatch(DASH_UUID,rid):return
@@ -888,6 +962,9 @@ class DashDisplayCache:
             if stale:self.schedule_locked(key)
             refreshing=self.refreshing_locked(key)
             data=dict(entry['payload'],cachedAt=entry['cachedAt'],cacheHit=initial_hit,refreshing=refreshing)
+            if key!=DASH_CACHE_LIST:
+                mileage=cached_mileage_projection(self.mileage.get(target),int(time.time()*1000))
+                if mileage:data.update(mileage)
             retry=self.retry_delay_locked(key) if refreshing else None
             if error and now<error[2]:
                 data['refreshError']=error[1]
@@ -919,9 +996,16 @@ class DashDisplayCache:
         with self.cv:
             if not self.generation or not self.pending:return False
             now=time.monotonic()
-            available=[k for k in self.pending if now>=self.next_read or (self.selection_available and k!=DASH_CACHE_LIST)]
+            for k in list(self.post_control):
+                if k not in self.pending or now-self.pending[k]>=60:
+                    self.pending.pop(k,None);self.post_control.discard(k)
+            # Post-attempt display refresh is one optional GET sequence,
+            # respects global upstream read cooldown/backoff; never resend.
+            available=[k for k in self.pending if (now>=self.next_read or (self.selection_available and k!=DASH_CACHE_LIST)) and
+                       (k not in self.post_control or now>=max(self.bot.retry_after,self.bot.niu.read_after,self.errors.get(k,(0,'',0))[2]))]
             if not available:return False
-            key=available[0];self.pending.pop(key);self.active.add(key)
+            key=next((k for k in available if k in self.post_control),available[0])
+            self.pending.pop(key);self.post_control.discard(key);self.active.add(key)
             self.next_read=now+15;self.selection_available=False
         try:
             problem=self.bot.auth_problem()
@@ -967,10 +1051,10 @@ class DashDisplayCache:
                     # Only explicit owner rejection can reach here. Shape/
                     # target mismatch was classified invalid_data and retained.
                     if key==DASH_CACHE_LIST:
-                        self.list_entry=None;self.owners.clear();self.default=None;self.statuses.clear();self.dirty.clear()
+                        self.list_entry=None;self.owners.clear();self.default=None;self.statuses.clear();self.mileage.clear();self.dirty.clear();self.post_control.clear()
                     else:
                         target=self.default if key==DASH_CACHE_DEFAULT else key
-                        self.statuses.pop(target,None);self.owners.discard(target);self.dirty.discard(target)
+                        self.statuses.pop(target,None);self.mileage.pop(target,None);self.owners.discard(target);self.dirty.discard(target);self.post_control.discard(target);self.pending.pop(target,None)
                         if self.list_entry:
                             p=self.list_entry['payload']
                             self.list_entry=dict(self.list_entry,payload=dict(p,vehicles=[v for v in p['vehicles'] if v['vehicle']!=target]))
@@ -1028,6 +1112,7 @@ class DashReadBridge:
         return True
     def bind_dispatcher(self,bot):
         if self.display:return
+        bot.dash_bridge=self
         self.display=DashDisplayCache(self,bot)
         bot.niu.observer=self.display.observe
         def committed(keys):
@@ -1569,17 +1654,17 @@ class Bot:
             if time.monotonic()<self.retry_after:raise APIError('cloud_retry_wait')
             if unresolved_trial(self.store):raise APIError('previous_trial_unresolved')
             if phase=='select':
-                message='正在只读核对车辆状态，若数据较旧最多等待约60秒；不会发送控制指令。' if arm['action']=='acc-off' else '正在只读核对车辆上次上报，不等待刷新；目前尚未发送控制指令。'
+                message='正在只读核对车辆状态。所有动作均需30秒内真实上报；仅上报过期且其余条件明确时有限复核，尚未发送控制指令。'
                 self.control_reply(owner,message)
                 preflight_start=time.monotonic()
-                snap=telegram_preflight(self.niu,arm)
-                LOG.info('控车 %s 初次核验 %.2f 秒',arm['action'],time.monotonic()-preflight_start)
+                snap,checks=telegram_preflight(self.niu,arm)
+                LOG.info('控车 %s 初次核验 %.2f 秒 / %s 次真实只读',arm['action'],time.monotonic()-preflight_start,checks)
                 data_age=telemetry_age(snap)
                 if arm['expires_at']<=time.time():raise APIError('trial_confirmation_expired')
                 arm=dict(arm,phase='confirm',nonce=secrets.token_hex(12))
                 label=CONTROL_LABELS[arm['action']]
                 safety={'seat':'确认车锁已锁定、未通电、座桶已关闭且活动范围安全。','acc-on':'确认车锁已锁定、未通电、座桶已关闭，不触碰油门。','acc-off':'确认已通电且静止。'}[arm['action']]
-                freshness='（旧上报不代表现场现状）' if data_age>TRIAL_MAX_AGE else ''
+                freshness=f'（本阶段真实只读 {checks} 次）'
                 delivery_start=time.monotonic()
                 expiry_hint='60秒内确认，执行前再次复核。' if arm.get('source')=='menu' else f'消息送达后最多60秒内确认（不超过授权到期 {local_time(arm["expires_at"])}），执行前再次复核。'
                 self.control_reply(owner,f'确认{label}？\n车辆上报：{data_age:.1f} 秒前{freshness}。\n本人必须仍在车旁，亲眼确认停车稳固、无人骑乘、未充电、周围安全。{safety}\n{expiry_hint}',[[{'text':'本人在车旁，确认'+label,'callback_data':'ctl:confirm:'+arm['nonce']}],[{'text':'取消','callback_data':'ctl:cancel:'+arm['nonce']}]])
@@ -1590,7 +1675,9 @@ class Bot:
                 return
             # This callback is the final explicit on-site confirmation. No future queued control.
             observed=[]
-            record=telegram_control_once(self.niu,arm,self.store,on_observed=observed.append)
+            bridge=getattr(self,'dash_bridge',None)
+            legacy_key=hmac.new(bridge.token.encode(),arm['vehicle'].encode(),hashlib.sha256).hexdigest() if bridge and bridge.runtime_valid() else None
+            record=telegram_control_once(self.niu,arm,self.store,on_observed=observed.append,legacy_vehicle_key=legacy_key)
             self.cache=observed[0] if observed else None
             self.last_query=time.monotonic() if observed else 0
             desc={'cloud_observed':'云端已观测到目标 ACC 状态，仍需现场核对。','ack_unverified':'云端已应答，实际动作仍需现场确认。','uncertain':'结果不明确，不得重发。'}[record['result']]
@@ -1609,6 +1696,12 @@ class Bot:
                 reason+='，剩余 '+str(math.ceil(max(0,self.retry_after-time.monotonic())))+' 秒'
                 if isinstance(failure,dict):reason+='；最近失败：'+read_error_label(failure.get('state'),failure.get('status'))
             if ex.endpoint in READ_ENDPOINTS:reason+=' · '+READ_ENDPOINTS[ex.endpoint]
+            if isinstance(ex,DashControlError):
+                labels=control_reason_text(ex.reasons)
+                if labels:reason+='；'+labels
+                if ex.age_seconds is not None:reason+=f'；车辆上报年龄 {ex.age_seconds:.1f} 秒（要求≤30秒）'
+                if type(ex.fresh_checks) is int:reason+=f'；本阶段真实只读 {ex.fresh_checks} 次'
+                if ex.retry_after is not None:reason+=f'；约 {math.ceil(ex.retry_after)} 秒后可重新主动尝试'
             if reason=='未分类错误' and re.fullmatch(r'[a-z_]{1,64}',ex.kind):reason+='（'+ex.kind+'）'
             self.control_reply(owner,'本次试验已停止（'+reason+'）。不会自动重发。'+('\n未发送车辆指令；仍在车旁时重新发送 /control。' if retry else ''))
     def handle(self,update):
@@ -1946,7 +2039,7 @@ def stale_seat_cli():
         finally:store.close()
 
 CONTROL_LABELS={'seat':'打开座桶','acc-on':'开机','acc-off':'关机'}
-CONTROL_REJECTIONS={'control_precondition_failed':'车辆状态不符合条件','trial_confirmation_expired':'授权或确认已过期','vehicle_changed':'车辆身份已变化','previous_trial_unresolved':'上次试验未完成现场核对','control_auth_not_ready':'授权未就绪','control_wait_timeout':'等待新上报超时','control_execution_timeout':'最终车况核验超时','control_not_allowed':'动作不允许'}
+CONTROL_REJECTIONS={'control_precondition_failed':'车辆状态不符合条件','trial_confirmation_expired':'授权或确认已过期','vehicle_changed':'车辆身份已变化','previous_trial_unresolved':'上次试验未完成现场核对','control_auth_not_ready':'授权未就绪','control_wait_timeout':'等待新上报超时','control_execution_timeout':'最终车况核验超时','control_not_allowed':'动作不允许','control_rate_limited':'控制发送频率保护'}
 TELEGRAM_ARM_SECONDS=300
 TELEGRAM_CONFIRM_SECONDS=60
 TELEGRAM_EXEC_SECONDS=30
@@ -2037,80 +2130,87 @@ def telemetry_age(s):
     return (dt.datetime.now(dt.timezone.utc)-stamp).total_seconds() if stamp else None
 
 def telegram_control_reasons(s,action):
-    now=dt.datetime.now(dt.timezone.utc)
-    stamp=parse_time(s['data'].get('infoTimestamp'))
-    age=(now-stamp).total_seconds() if stamp else None
-    # Seat and startup only: bounded last-known parked state plus on-site confirmation.
-    # Shutdown always requires fresh telemetry, including at the final wire check.
-    if action in ('seat','acc-on') and age is not None and age>TRIAL_MAX_AGE:
-        return stale_seat_reasons(s,now)[0]
-    reasons=control_reasons(s,action,now)
-    if not isinstance(s.get('model'),str) or not s['model'].startswith('FX 风速'):reasons.append('车型未验收')
-    if action in ('seat','acc-on') and boolean(s['data'].get('lockStatus'),'yes','no')!='yes':reasons.append('车辆锁定未确认')
-    return reasons
+    # Normal Telegram and MotoDash use the same strict evidence. The old
+    # stale-seat local experiment remains a separate opt-in local command,
+    # never an exception for ordinary Telegram or HTTP controls.
+    return control_safety_evidence(s,action)[0]
+
+def telegram_auth_ready(api):
+    now=time.monotonic()
+    if not api.token or now>=api.expires or now<api.read_after:raise APIError('control_auth_not_ready')
+
+def telegram_control_snapshot(api,arm,deadline):
+    def owner(timeout):
+        sn,v=api.owner_vehicle(timeout=timeout)
+        if vehicle_digest(sn)!=arm['vehicle']:raise APIError('vehicle_changed')
+        return sn,v
+    return control_fresh_snapshot(arm['action'],deadline,owner,
+        lambda sn,v,timeout:api.snapshot_for(sn,v,timeout=timeout),
+        check_auth=lambda:telegram_auth_ready(api))
 
 def telegram_preflight(api,arm):
     if arm['action'] not in CONTROL_LABELS:raise APIError('control_not_allowed')
-    sn,v=api.owner_vehicle()
-    if vehicle_digest(sn)!=arm['vehicle']:raise APIError('vehicle_changed')
-    deadline=min(time.monotonic()+60,time.monotonic()+max(0,arm['expires_at']-time.time()))
-    for i in range(5):
-        if time.monotonic()>=deadline:raise APIError('control_wait_timeout')
-        snap=api.snapshot_for(sn,v);reasons=telegram_control_reasons(snap,arm['action'])
-        if not reasons and time.monotonic()<deadline:return snap
-        # Only shutdown may wait for a fresh timestamp. Other uncertainty stops.
-        if arm['action']!='acc-off' or reasons!=['上报时间超过30秒或无有效时间']:raise APIError('control_precondition_failed')
-        age=telemetry_age(snap)
-        if age is None or age<0:raise APIError('control_precondition_failed')
-        if i==4 or deadline-time.monotonic()<15:break
-        time.sleep(15)
-    raise APIError('control_wait_timeout')
+    now=time.monotonic()
+    deadline=now+min(60,max(0,arm['expires_at']-time.time()))
+    _,_,snap,checks=telegram_control_snapshot(api,arm,deadline)
+    return snap,checks
 
-def telegram_control_once(api,arm,store,on_observed=None):
+def telegram_control_once(api,arm,store,on_observed=None,legacy_vehicle_key=None):
     action=arm.get('action')
     if action not in CONTROL_LABELS:raise APIError('control_not_allowed')
     if unresolved_trial(store):raise APIError('previous_trial_unresolved')
-    # Human confirmation and final read-only execution have independent budgets.
-    # Overall permit expiry still caps execution. No delayed queue or automatic send.
+    # Human confirmation and bounded final execution retain their independent
+    # budgets. No delayed queued command: every actual send is checked again.
     wall=time.time();limit=min(arm['expires_at'],arm['confirmed_until'])
     if not wall<limit or limit-wall>TELEGRAM_CONFIRM_SECONDS:raise APIError('trial_confirmation_expired')
     begin=time.monotonic();deadline=begin+min(TELEGRAM_EXEC_SECONDS,arm['expires_at']-wall)
-    sn,v=api.owner_vehicle()
-    if vehicle_digest(sn)!=arm['vehicle']:raise APIError('vehicle_changed')
-    snap=api.snapshot_for(sn,v)
+    sn,v,snap,checks=telegram_control_snapshot(api,arm,deadline)
     now=time.monotonic()
-    LOG.info('控车 %s 最终核验 %.2f 秒',action,now-begin)
-    if now>=deadline:raise APIError('control_execution_timeout')
-    if telegram_control_reasons(snap,action):raise APIError('control_precondition_failed')
-    if not api.token or now>=api.expires or now<api.read_after:raise APIError('control_auth_not_ready')
+    reasons,age=control_safety_evidence(snap,action)
+    LOG.info('控车 %s 最终核验 %.2f 秒 / %s 次真实只读',action,now-begin,checks)
+    if now>=deadline:raise DashControlError('control_execution_timeout',['preflight_deadline'],age,fresh_checks=checks)
+    if reasons:raise DashControlError('control_precondition_failed',reasons,age,fresh_checks=checks)
+    telegram_auth_ready(api)
     before=parse_time(snap['data'].get('infoTimestamp'))
-    record={'action':action,'mode':'telegram_onsite','time':utc_now(),'result':'pending','data_age_seconds':round(telemetry_age(snap),1)}
-    if arm.get('source')=='menu':record.update(control_source='menu',control_owner=arm['owner'],vehicle_binding=arm['vehicle'],config_binding=arm['binding'])
-    store.set('last_trial',record)
+    digest=vehicle_digest(sn)
+    record={'action':action,'mode':'telegram_onsite','time':utc_now(),'result':'pending','data_age_seconds':round(age,1),
+            'fresh_checks':checks,'vehicle_binding':digest}
+    if arm.get('source')=='menu':record.update(control_source='menu',control_owner=arm['owner'],config_binding=arm['binding'])
+    wall=time.time();wait=control_dispatch_wait(store,digest,wall,legacy_vehicle_key)
+    if wait>0:raise DashControlError('control_rate_limited',['rate_limited'],age,wait,fresh_checks=checks)
+    store.set_many([('last_trial',record)]+control_dispatch_pairs(digest,wall,legacy_vehicle_key))
     start=time.monotonic()
-    if start>=deadline or telegram_control_reasons(snap,action):
+    reasons,age=control_safety_evidence(snap,action)
+    auth_ready=bool(api.token) and start<api.expires and start>=api.read_after
+    if start>=deadline or not auth_ready or reasons:
         record['result']='cancelled_before_send';store.set('last_trial',record)
-        raise APIError('control_execution_timeout' if start>=deadline else 'control_precondition_failed')
+        reason='control_execution_timeout' if start>=deadline else 'control_auth_not_ready' if not auth_ready else 'control_precondition_failed'
+        raise DashControlError(reason,reasons if reason=='control_precondition_failed' else ['preflight_deadline' if start>=deadline else 'auth_not_ready'],age,fresh_checks=checks)
     return send_control_wire_once(api,sn,v,before,record,store,start,on_observed)
 
 def send_control_wire_once(api,sn,v,before,record,store,start,on_observed=None):
     """Single existing verified command send and bounded readback. No replay."""
     action=record['action']
     try:
-        resp=http('https://app-api.niu.com/v5/cmd/creat','POST',{'sn':sn,'type':TRIAL_COMMANDS[action]},headers={'token':api.token,'User-Agent':UA},timeout=15)
-        record['command_status']=resp['status'] if type(resp.get('status')) is int else None
-        record['result']='ack_unverified' if record['command_status']==0 else 'uncertain'
-        record['command_diagnostic']=inspect_command_fields(resp)
-        if resp.get('status') in (20021,'20021'):api.read_after=time.monotonic()+1800;api.persist_auth()
-    except APIError as ex:
-        record['result']='uncertain';record['command_error']=ex.kind;record['command_http_status']=ex.status
-        if ex.status==429:api.read_after=time.monotonic()+1800;api.persist_auth()
-        elif ex.status in (401,403):api.invalidate()
-    record['http_elapsed_seconds']=round(time.monotonic()-start,3);store.set('last_trial',record)
-    if action!='seat' and record['result']=='ack_unverified':
-        observed=observe_trial_acc(api,sn,v,before,record,store)
-        if observed is not None and on_observed is not None:on_observed(observed)
-    return record
+        try:
+            resp=http('https://app-api.niu.com/v5/cmd/creat','POST',{'sn':sn,'type':TRIAL_COMMANDS[action]},headers={'token':api.token,'User-Agent':UA},timeout=15)
+            record['command_status']=resp['status'] if type(resp.get('status')) is int else None
+            record['result']='ack_unverified' if record['command_status']==0 else 'uncertain'
+            record['command_diagnostic']=inspect_command_fields(resp)
+            if resp.get('status') in (20021,'20021'):api.read_after=time.monotonic()+1800;api.persist_auth()
+        except APIError as ex:
+            record['result']='uncertain';record['command_error']=ex.kind;record['command_http_status']=ex.status
+            if ex.status==429:api.read_after=time.monotonic()+1800;api.persist_auth()
+            elif ex.status in (401,403):api.invalidate()
+        record['http_elapsed_seconds']=round(time.monotonic()-start,3);store.set('last_trial',record)
+        if action!='seat' and record['result']=='ack_unverified':
+            observed=observe_trial_acc(api,sn,v,before,record,store)
+            if observed is not None and on_observed is not None:on_observed(observed)
+        return record
+
+    finally:
+        observe=getattr(api,'_observe',None)
+        if observe:observe('control_attempt',{'vehicle_key':vehicle_digest(sn)})
 
 
 # RC7 independent, opt-in, locally authorized on-site control. The same Bot
@@ -2184,11 +2284,13 @@ DASH_PREPARE_AUDIT_KEY='dash_control_prepare_failures'
 DASH_PREPARE_AUDIT_LIMIT=32
 
 class DashControlError(APIError):
-    def __init__(self,kind,reasons,age_seconds=None,retry_after=None,status=None):
+    def __init__(self,kind,reasons,age_seconds=None,retry_after=None,status=None,fresh_checks=None):
         super().__init__(kind,status)
-        self.reasons=list(reasons);self.age_seconds=age_seconds;self.retry_after=retry_after
+        self.reasons=list(reasons);self.age_seconds=age_seconds;self.retry_after=retry_after;self.fresh_checks=fresh_checks
 
-def dash_control_evidence(s,action,now=None):
+def control_safety_evidence(s,action,now=None):
+    # One predicate for both wire clients. Normalize only action names.
+    action={'acc-on':'acc_on','acc-off':'acc_off'}.get(action,action) if isinstance(action,str) else None
     if action not in DASH_ACTIONS:return ['control_not_allowed'],None
     m=s.get('data') if isinstance(s,dict) else None
     if not isinstance(m,dict):m={}
@@ -2212,9 +2314,11 @@ def dash_control_evidence(s,action,now=None):
     if action in ('acc_on','seat') and boolean(m.get('lockStatus'),'yes','no')!='yes':reasons.append('lock_unconfirmed')
     return reasons,age
 
+def dash_control_evidence(s,action,now=None):
+    return control_safety_evidence(s,action,now)
+
 def dash_control_reasons(s,action):
-    # Compatibility for existing callers/tests. Same safety decisions as RC7.
-    return dash_control_evidence(s,action)[0]
+    return control_safety_evidence(s,action)[0]
 
 DASH_REASON_BY_ERROR={'control_execution_timeout':'preflight_deadline','trial_confirmation_expired':'preflight_deadline','confirmation_expired':'preflight_deadline',
     'manual_authorization_required':'auth_not_ready','auth_expired':'auth_not_ready','refresh_failed':'auth_not_ready',
@@ -2235,17 +2339,29 @@ DASH_PUBLIC_REASONS=DASH_PUBLIC_ERRORS|set(DASH_REASON_BY_ERROR.values())|{
 def dash_stage(operation):
     return 'result' if operation.startswith('result/') else operation
 
+CONTROL_REASON_TEXT={'telemetry_stale':'未取得新鲜车辆上报','telemetry_time_unknown':'上报时间未知',
+    'telemetry_time_future':'上报时间异常','vehicle_offline':'车辆离线','vehicle_online_unknown':'在线状态不明',
+    'speed_unknown':'车速未知','vehicle_moving':'车辆非静止','charging':'车辆充电中','charging_unknown':'充电状态不明',
+    'acc_unknown':'ACC 状态不明','acc_state_mismatch':'ACC 状态不满足动作','model_unverified':'车型未验收',
+    'lock_unconfirmed':'车锁状态未确认','preflight_deadline':'安全复核已超时','auth_not_ready':'授权未就绪',
+    'rate_limited':'频率保护','owner_unverified':'车主身份未核实','previous_unresolved':'上次控制仍未核对',
+    'upstream_unavailable':'云端读取异常'}
+def control_reason_text(reasons):
+    return '；'.join(CONTROL_REASON_TEXT[x] for x in reasons if x in CONTROL_REASON_TEXT)
+
 def dash_safe_age(value):
     return round(value,1) if type(value) in (int,float) and math.isfinite(value) else None
 
 def dash_safe_retry(value):
     return max(0,math.ceil(value)) if type(value) in (int,float) and math.isfinite(value) else None
 
-def dash_error_payload(error,stage,reasons=None,age=None,retry=None):
+def dash_error_payload(error,stage,reasons=None,age=None,retry=None,fresh_checks=None):
     public=error if error in DASH_PUBLIC_ERRORS else 'upstream_unavailable'
     safe_reasons=[r for r in (reasons or []) if isinstance(r,str) and r in DASH_PUBLIC_REASONS]
-    return {'ok':False,'error':public,'stage':stage,'reasons':safe_reasons or [DASH_REASON_BY_ERROR.get(public,public)],
+    result={'ok':False,'error':public,'stage':stage,'reasons':safe_reasons or [DASH_REASON_BY_ERROR.get(public,public)],
             'ageSeconds':dash_safe_age(age),'retryAfter':dash_safe_retry(retry)}
+    if type(fresh_checks) is int and 0<=fresh_checks<=1+len(DASH_RECHECK_DELAYS):result['freshChecks']=fresh_checks
+    return result
 
 def dash_diagnostic_get(store,key):
     """Best effort for error reporting only; never use to authorize a send."""
@@ -2261,14 +2377,14 @@ def dash_prepare_audit(bot,vehicle,body,payload):
          'vehicleRef':hashlib.sha256(vehicle.encode()).hexdigest()[:12],
          'requestRef':hashlib.sha256(rid.encode()).hexdigest()[:12] if isinstance(rid,str) and re.fullmatch(DASH_UUID,rid) else None,
          'error':payload['error'],'reasons':payload['reasons'],'ageSeconds':payload['ageSeconds'],
-         'retryAfter':payload['retryAfter'],'sent':False}
+         'retryAfter':payload['retryAfter'],'freshChecks':payload.get('freshChecks'),'sent':False}
     try:
         old=bot.store.get(DASH_PREPARE_AUDIT_KEY)
         recent=old[-(DASH_PREPARE_AUDIT_LIMIT-1):] if isinstance(old,list) else []
         bot.store.set(DASH_PREPARE_AUDIT_KEY,recent+[row])
     except (sqlite3.Error,ValueError,TypeError):
         LOG.warning('Dash prepare diagnostic persistence failed')
-    LOG.info('Dash prepare refused: %s reasons=%s age=%s retry=%s',row['error'],','.join(row['reasons']),row['ageSeconds'],row['retryAfter'])
+    LOG.info('Dash prepare refused: %s reasons=%s age=%s retry=%s reads=%s',row['error'],','.join(row['reasons']),row['ageSeconds'],row['retryAfter'],row['freshChecks'])
 
 def dash_bounded_timeout(deadline):
     remaining=deadline-time.monotonic()
@@ -2281,6 +2397,67 @@ def dash_cooldown(previous,previous_car,now):
     if type(previous) in (float,int) and math.isfinite(previous):waits.append(DASH_GLOBAL_COOLDOWN-(now-previous))
     if type(previous_car) in (float,int) and math.isfinite(previous_car):waits.append(DASH_ACTION_COOLDOWN-(now-previous_car))
     return max(waits)
+
+def control_fresh_snapshot(action,deadline,find_owner,read_snapshot,check_auth=None,on_sample=None):
+    """Common normal safety core: verify exact owner, take fresh real reads.
+
+    The caller supplies only channel authorization and target resolver. Both
+    use the same evidence, deadline and bounded stale-only GET observation.
+    No UI cache, vehicle wake, arbitrary request or write is available here.
+    """
+    reads=0;age=None
+    def auth():
+        if check_auth:check_auth()
+    try:
+        auth()
+        sn,v=find_owner(dash_bounded_timeout(deadline))
+        if not isinstance(sn,str) or not sn or not isinstance(v,dict) or v.get('isMaster') is not True:
+            raise APIError('owner_required')
+        if not isinstance(v.get('sku_name'),str) or not v['sku_name'].startswith('FX 风速'):
+            raise DashControlError('control_not_allowed',['model_unverified'],fresh_checks=0)
+        def sample():
+            nonlocal reads
+            auth()
+            timeout=dash_bounded_timeout(deadline)
+            reads+=1
+            result=read_snapshot(sn,v,timeout)
+            if not isinstance(result,dict) or result.get('vehicle_key')!=vehicle_digest(sn):
+                raise APIError('vehicle_changed')
+            if on_sample:on_sample()
+            return result
+        s=sample()
+        reasons,age=control_safety_evidence(s,action)
+        # Exactly the existing bounded recheck; only sole stale known-safe
+        # telemetry may be observed again. Reads do not cause ECU wake.
+        for delay in DASH_RECHECK_DELAYS:
+            if reasons!=['telemetry_stale'] or deadline-time.monotonic()<delay+2:break
+            time.sleep(delay)
+            if deadline-time.monotonic()<1:break
+            s=sample()
+            reasons,age=control_safety_evidence(s,action)
+        if reasons:raise DashControlError('control_precondition_failed',reasons,age,fresh_checks=reads)
+        if time.monotonic()>=deadline:raise DashControlError('control_execution_timeout',['preflight_deadline'],age,fresh_checks=reads)
+        return sn,v,s,reads
+    except APIError as ex:
+        public=ex.kind if ex.kind in DASH_PUBLIC_ERRORS else 'upstream_unavailable'
+        wrapped=DashControlError(ex.kind,getattr(ex,'reasons',None) or [DASH_REASON_BY_ERROR.get(public,public)],
+            getattr(ex,'age_seconds',None) if getattr(ex,'age_seconds',None) is not None else age,
+            getattr(ex,'retry_after',None),status=ex.status,fresh_checks=reads)
+        wrapped.endpoint=ex.endpoint
+        raise wrapped from None
+
+def control_dispatch_wait(store,digest,now,legacy_vehicle_key=None):
+    prior=store.get('dash_control_send_rate')
+    canonical=store.get('control_send_rate:'+digest)
+    wait=dash_cooldown(prior,canonical,now)
+    if legacy_vehicle_key:
+        wait=max(wait,dash_cooldown(prior,store.get('dash_control_send_rate:'+legacy_vehicle_key),now))
+    return wait
+
+def control_dispatch_pairs(digest,wall,legacy_vehicle_key=None):
+    pairs=[('dash_control_send_rate',wall),('control_send_rate:'+digest,wall)]
+    if legacy_vehicle_key:pairs.append(('dash_control_send_rate:'+legacy_vehicle_key,wall))
+    return pairs
 
 class DashControlBridge:
     def __init__(self,read_token,control_tokens):
@@ -2301,38 +2478,24 @@ class DashControlBridge:
             if ex.endpoint:bot.mark_failure(ex.kind,ex.status,ex.endpoint)
             raise
     def snapshot(self,bot,vehicle,action,deadline):
-        sn,v=self.owner(bot,vehicle,deadline)
-        def read():
+        def owner(timeout):
             self.auth(bot)
-            try:s=bot.niu.snapshot_for(sn,v,timeout=dash_bounded_timeout(deadline))
+            try:return dash_owned_vehicle(bot.niu,self.read_token,vehicle,timeout=timeout)
+            except APIError as ex:
+                if ex.endpoint:bot.mark_failure(ex.kind,ex.status,ex.endpoint)
+                raise
+        def read(sn,v,timeout):
+            try:return bot.niu.snapshot_for(sn,v,timeout=timeout)
             except APIError as ex:
                 if ex.endpoint or not isinstance(ex,DashControlError):bot.mark_failure(ex.kind,ex.status,ex.endpoint or '/v5/scooter/motor_data/index_info')
                 raise
-            if not isinstance(s,dict) or s.get('vehicle_key')!=vehicle_digest(sn):raise APIError('vehicle_changed')
-            bot.mark_success()
-            return s
-        s=read()
-        reasons,age=dash_control_evidence(s,action)
-        # Only stale, otherwise-known-safe evidence may be observed again.
-        # Maximum two additional existing GETs; no wake endpoint or command.
-        for delay in DASH_RECHECK_DELAYS:
-            if reasons!=['telemetry_stale'] or deadline-time.monotonic()<delay+2:break
-            time.sleep(delay)
-            if deadline-time.monotonic()<1:break
-            try:s=read()
-            except APIError as ex:
-                # Preserve last real observation separately; don't mislabel
-                # an upstream transport/auth failure as a successful refresh.
-                public=ex.kind if ex.kind in DASH_PUBLIC_ERRORS else 'upstream_unavailable'
-                raise DashControlError(ex.kind,[DASH_REASON_BY_ERROR.get(public,public)],age,status=ex.status) from None
-            reasons,age=dash_control_evidence(s,action)
-        if reasons:raise DashControlError('control_precondition_failed',reasons,age)
-        if time.monotonic()>=deadline:raise DashControlError('control_execution_timeout',['preflight_deadline'],age)
-        return sn,v,s
+        return control_fresh_snapshot(action,deadline,owner,read,
+            check_auth=lambda:self.auth(bot),on_sample=bot.mark_success)
     @staticmethod
     def response(receipt):
         result={'ok':True,'request_id':receipt['request_id'],'state':receipt['state']}
         if receipt.get('state')=='unknown' and receipt.get('resolved') is True:result['resolved']=True
+        if type(receipt.get('freshChecks')) is int:result['freshChecks']=receipt['freshChecks']
         if receipt.get('state')=='failed':
             metadata=dash_error_payload(receipt.get('reason','control_precondition_failed'),'result',receipt.get('reasons'),receipt.get('ageSeconds'),receipt.get('retryAfter'))
             result.update(sent=False,error=metadata['error'],reasons=metadata['reasons'],ageSeconds=metadata['ageSeconds'],retryAfter=metadata['retryAfter'])
@@ -2388,17 +2551,17 @@ class DashControlBridge:
         if wait>0:raise DashControlError('control_rate_limited',['rate_limited'],retry_after=wait)
         # Persist rate before upstream work, including rejected preflights.
         bot.store.set_many([('dash_control_rate',now),('dash_control_rate:'+vehicle,now)])
-        _,_,s=self.snapshot(bot,vehicle,action,deadline)
+        _,_,s,checks=self.snapshot(bot,vehicle,action,deadline)
         reasons,age=dash_control_evidence(s,action)
-        if reasons:raise DashControlError('control_precondition_failed',reasons,age)
-        if time.monotonic()>=deadline:raise DashControlError('control_execution_timeout',['preflight_deadline'],age)
+        if reasons:raise DashControlError('control_precondition_failed',reasons,age,fresh_checks=checks)
+        if time.monotonic()>=deadline:raise DashControlError('control_execution_timeout',['preflight_deadline'],age,fresh_checks=checks)
         self.challenges={k:v for k,v in self.challenges.items() if v['expires']>time.monotonic()}
         challenge=secrets.token_urlsafe(32)
         self.challenges[rid]={'vehicle':vehicle,'action':action,'challenge':challenge,'expires':time.monotonic()+DASH_CONFIRM_SECONDS}
         # No challenge or access credential enters the audit record.
         receipt={'request_id':rid,'vehicle':vehicle,'action':action,'state':'pending','created_at':utc_now()}
         bot.store.set(DASH_RECEIPT_PREFIX+rid,receipt)
-        return {'ok':True,'request_id':rid,'action':action,'challenge':challenge,'expires_in':DASH_CONFIRM_SECONDS,'ageSeconds':dash_safe_age(age)}
+        return {'ok':True,'request_id':rid,'action':action,'challenge':challenge,'expires_in':DASH_CONFIRM_SECONDS,'ageSeconds':dash_safe_age(age),'freshChecks':checks}
     def execute(self,bot,vehicle,body,deadline):
         if not isinstance(body,dict) or set(body)!={'request_id','challenge','confirmed'}:raise APIError('invalid_request')
         rid=body.get('request_id');challenge=body.get('challenge')
@@ -2418,38 +2581,37 @@ class DashControlBridge:
             self.auth(bot)
             start=time.monotonic();wire_deadline=min(deadline,pending['expires'],start+30)
             if start>=wire_deadline:raise APIError('trial_confirmation_expired')
-            sn,v,s=self.snapshot(bot,vehicle,action,wire_deadline)
+            sn,v,s,checks=self.snapshot(bot,vehicle,action,wire_deadline)
             now=time.monotonic()
-            if now>=wire_deadline:raise DashControlError('control_execution_timeout',['preflight_deadline'],dash_control_evidence(s,action)[1])
+            if now>=wire_deadline:raise DashControlError('control_execution_timeout',['preflight_deadline'],dash_control_evidence(s,action)[1],fresh_checks=checks)
             if action not in self.actions(bot,vehicle) or unresolved_trial(bot.store):raise APIError('control_not_allowed')
             if not bot.niu.token or now>=bot.niu.expires or now<bot.niu.read_after:raise APIError('control_auth_not_ready')
             before=parse_time(s['data'].get('infoTimestamp'))
             record={'action':DASH_ACTIONS[action],'mode':'dash_onsite','time':utc_now(),'result':'pending',
                     'data_age_seconds':round(telemetry_age(s),1),'dash_request_id':rid,
-                    'vehicle_binding':vehicle_digest(sn)}
+                    'vehicle_binding':vehicle_digest(sn),'fresh_checks':checks}
             # Atomic transaction makes rollback to RC6 safe: the old Telegram
             # channel already checks the same last_trial unresolved guard.
             # Rate-limit actual dispatch as well as prepare. Two previously
             # prepared requests must not bunch together into a burst of writes.
-            wall=time.time();prev=bot.store.get('dash_control_send_rate');prev_car=bot.store.get('dash_control_send_rate:'+vehicle)
-            wait=dash_cooldown(prev,prev_car,wall)
-            if wait>0:raise DashControlError('control_rate_limited',['rate_limited'],dash_control_evidence(s,action)[1],wait)
-            receipt=dict(receipt,state='accepted',accepted_at=utc_now())
-            bot.store.set_many([(DASH_RECEIPT_PREFIX+rid,receipt),('last_trial',record),
-                                ('dash_control_send_rate',wall),('dash_control_send_rate:'+vehicle,wall)])
+            wall=time.time();digest=vehicle_digest(sn)
+            wait=control_dispatch_wait(bot.store,digest,wall,vehicle)
+            if wait>0:raise DashControlError('control_rate_limited',['rate_limited'],dash_control_evidence(s,action)[1],wait,fresh_checks=checks)
+            receipt=dict(receipt,state='accepted',accepted_at=utc_now(),freshChecks=checks)
+            bot.store.set_many([(DASH_RECEIPT_PREFIX+rid,receipt),('last_trial',record)]+control_dispatch_pairs(digest,wall,vehicle))
             now=time.monotonic()
             auth_ready=bool(bot.niu.token) and now<bot.niu.expires and now>=bot.niu.read_after
             reasons,age=dash_control_evidence(s,action)
             if now>=wire_deadline or not auth_ready or reasons:
                 record['result']='cancelled_before_send'
                 reason='control_execution_timeout' if now>=wire_deadline else 'control_auth_not_ready' if not auth_ready else 'control_precondition_failed'
-                metadata=dash_error_payload(reason,'execute',reasons if reason=='control_precondition_failed' else None,age)
+                metadata=dash_error_payload(reason,'execute',reasons if reason=='control_precondition_failed' else None,age,fresh_checks=checks)
                 receipt=dict(receipt,state='failed',finished_at=utc_now(),reason=metadata['error'],reasons=metadata['reasons'],ageSeconds=metadata['ageSeconds'],retryAfter=metadata['retryAfter'])
                 bot.store.set_many([(DASH_RECEIPT_PREFIX+rid,receipt),('last_trial',record)])
                 return self.response(receipt)
         except APIError as ex:
-            metadata=dash_error_payload(ex.kind,'execute',getattr(ex,'reasons',None),getattr(ex,'age_seconds',None),getattr(ex,'retry_after',None))
-            receipt=dict(receipt,state='failed',finished_at=utc_now(),reason=metadata['error'],reasons=metadata['reasons'],ageSeconds=metadata['ageSeconds'],retryAfter=metadata['retryAfter'])
+            metadata=dash_error_payload(ex.kind,'execute',getattr(ex,'reasons',None),getattr(ex,'age_seconds',None),getattr(ex,'retry_after',None),getattr(ex,'fresh_checks',None))
+            receipt=dict(receipt,state='failed',finished_at=utc_now(),reason=metadata['error'],reasons=metadata['reasons'],ageSeconds=metadata['ageSeconds'],retryAfter=metadata['retryAfter'],freshChecks=metadata.get('freshChecks'))
             bot.store.set(DASH_RECEIPT_PREFIX+rid,receipt)
             raise
         # This is the only actual write. No retry, no delayed background resend.
@@ -2494,7 +2656,7 @@ class DashControlBridge:
                 # This stage never dispatches, even when it recorded a cooldown.
                 remaining=dash_cooldown(dash_diagnostic_get(bot.store,'dash_control_rate'),dash_diagnostic_get(bot.store,'dash_control_rate:'+vehicle),time.time())
                 if remaining>0:retry=max(remaining,retry or 0)
-            payload=dash_error_payload(ex.kind,stage,getattr(ex,'reasons',None),getattr(ex,'age_seconds',None),retry)
+            payload=dash_error_payload(ex.kind,stage,getattr(ex,'reasons',None),getattr(ex,'age_seconds',None),retry,getattr(ex,'fresh_checks',None))
             if stage=='prepare':
                 payload['sent']=False
                 dash_prepare_audit(bot,vehicle,body,payload)
@@ -2534,10 +2696,10 @@ def dash_control_diagnostics_cli():
         # Only records generated by the fixed sanitized audit writer.
         try:when=parse_time(r.get('at'))
         except (ValueError,TypeError):when=None
-        meta=dash_error_payload(r.get('error','upstream_unavailable'),'prepare',r.get('reasons'),r.get('ageSeconds'),r.get('retryAfter'))
+        meta=dash_error_payload(r.get('error','upstream_unavailable'),'prepare',r.get('reasons'),r.get('ageSeconds'),r.get('retryAfter'),r.get('freshChecks'))
         action=r.get('action')
         print(json.dumps({'at':when.isoformat() if when else None,'stage':'prepare','action':action if isinstance(action,str) and action in DASH_ACTIONS else None,
-            'error':meta['error'],'reasons':meta['reasons'],'ageSeconds':meta['ageSeconds'],'retryAfter':meta['retryAfter'],'sent':False},ensure_ascii=False))
+            'error':meta['error'],'reasons':meta['reasons'],'ageSeconds':meta['ageSeconds'],'retryAfter':meta['retryAfter'],'freshChecks':meta.get('freshChecks'),'sent':False},ensure_ascii=False))
  
 def dash_control_vehicles_cli():
     # Local authenticated query; show opaque IDs only, never serials or tokens.

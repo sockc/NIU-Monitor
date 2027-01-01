@@ -154,7 +154,7 @@ class DashControlTest(unittest.TestCase):
         self.store.set_many([('last_trial',last)]+niu.dash_resolved_pairs(self.store,last))
         self.assertFalse(niu.unresolved_trial(self.store))
         self.store.set('last_trial',{'result':'cloud_observed'})
-        self.assertEqual(self.request('result/'+self.rid)[1],{'ok':True,'request_id':self.rid,'state':'unknown','resolved':True,'stage':'result'})
+        self.assertEqual(self.request('result/'+self.rid)[1],{'ok':True,'request_id':self.rid,'state':'unknown','resolved':True,'stage':'result','freshChecks':1})
     def test_policy_revoked_before_send(self):
         p=self.prepare();self.store.set('dash_control_policy',None)
         with patch('niu.http') as wire:
