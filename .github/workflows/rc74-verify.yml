@@ -1,0 +1,27 @@
+name: NIU-Monitor RC7.4 mock regression and non-root image
+on:
+  push:
+    branches: [verify/motodash-rc7.4-control-bridge]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  unit-and-image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify Python and shell syntax
+        run: |
+          python -m py_compile niu.py scripts/check-motodash-read-latency.py
+          bash -n scripts/upgrade-motodash-rc7.4.sh
+      - name: Mock-only regression (no live NIU calls)
+        run: python -m unittest discover -s tests -v
+      - name: Verify image source readable under umask 077 and arbitrary non-root UID
+        run: |
+          chmod 600 niu.py
+          docker build -t niu-motodash-rc74-permissions-test .
+          docker run --rm --network none --read-only --user 12345:12345 --entrypoint sh niu-motodash-rc74-permissions-test -c 'test -r /app/niu.py && python -c "compile(open(\"/app/niu.py\", \"rb\").read(), \"/app/niu.py\", \"exec\")"'

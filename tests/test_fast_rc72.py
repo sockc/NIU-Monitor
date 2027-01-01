@@ -172,6 +172,34 @@ class Rc72FastBridgeTest(unittest.TestCase):
         end=time.monotonic()+timeout
         while not f() and time.monotonic()<end:time.sleep(.02)
         self.assertTrue(f())
+    def test_rc74_selection_reuses_one_real_owner_proof(self):
+        r=self.start()
+        r.warm(niu.DASH_LIST)
+        # The list is served before its finalization: drain it without
+        # manually manufacturing a selection proof.
+        r.allow_refresh()
+        self.assertEqual(self.fake.counts(),(1,0,0))
+        r.warm(niu.DASH_PATH+'/'+A)
+        r.allow_refresh()
+        self.assertEqual(self.fake.counts(),(1,1,0))
+        # Proof is single-use: another vehicle status requires owner read.
+        r.warm(niu.DASH_PATH+'/'+B)
+        r.allow_refresh()
+        self.assertEqual(self.fake.counts(),(2,2,0))
+
+    def test_rc74_backoff_preserves_cache_and_does_not_schedule(self):
+        r=self.start();r.warm(niu.DASH_LIST);status=r.warm(niu.DASH_PATH+'/'+A)
+        r.allow_refresh();before=self.fake.counts()
+        r.bot.retry_after=time.monotonic()+3600
+        with patch.object(niu,'DASH_CACHE_TTL_MS',0):
+            code,v,_,retry=r.http(niu.DASH_PATH+'/'+A)
+            self.assertEqual(code,200);self.assertEqual(v['cachedAt'],status['cachedAt'])
+            self.assertEqual(v['refreshError'],'upstream_retry');self.assertFalse(v['refreshing'])
+            self.assertGreater(int(retry),3500)
+            self.assertEqual(r.http(niu.DASH_PATH+'/'+B)[0],429)
+        self.assertEqual(self.fake.counts(),before)
+        self.assertFalse(r.bridge.display.pending)
+
     def test_real_loopback_fast_cache_during_telegram_longpoll_and_upstream_timeout(self):
         r=self.start()
         self.assertTrue(self.fake.poll_entered.wait(2))

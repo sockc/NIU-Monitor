@@ -1,6 +1,7 @@
 """NIU Monitor 0.3.0-rc11c: owner-only, read-only cloud client and Telegram bot."""
 import argparse
 import contextlib
+from collections import Counter, deque
 import datetime as dt
 import fcntl
 import getpass
@@ -31,7 +32,7 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-VERSION = '0.3.0-rc15.3-motodash-rc7.3'
+VERSION = '0.3.0-rc15.4-motodash-rc7.4'
 ROOT = Path(os.environ.get('NIU_ROOT', Path(__file__).resolve().parent))
 CFG = ROOT / 'config' / 'config.json'
 DATA = ROOT / 'data'
@@ -222,6 +223,7 @@ def token_response(r):
 class Niu:
     def __init__(self,c,auth_cache=None,allow_login=False,allow_refresh=False):
         self.observer=None
+        self.read_source='other';self.read_attempts=deque(maxlen=4096)
         self.allow_login=allow_login; self.allow_refresh=allow_refresh; self.c=c; self.token=None; self.expires=0; self.next_login=0; self.read_after=0; self.auth_cache=auth_cache
         self.refresh_token=None;self.refresh_expires_at=None;self.expiry_source='legacy';self.refresh_result='unknown';self.last_refresh_at=None
         if auth_cache:
@@ -311,6 +313,14 @@ class Niu:
         deadline=min(wall+self.expires-now,self.refresh_expires_at)
         due=max(deadline-AUTO_REFRESH_MARGIN,(self.last_refresh_at or 0)+AUTO_REFRESH_MIN_INTERVAL)
         return due if due<deadline else None
+    @contextlib.contextmanager
+    def read_scope(self,source):
+        old=self.read_source;self.read_source=source
+        try:yield
+        finally:self.read_source=old
+    def read_counts(self):
+        now=time.monotonic()
+        return Counter((source,path) for stamp,source,path in self.read_attempts if 0<=now-stamp<3600)
     def query(self,path,params=None,*,timeout=None):
         if path not in READ_ENDPOINTS:
             raise APIError('endpoint_not_allowed')
@@ -321,6 +331,7 @@ class Niu:
                 url='https://app-api.niu.com'+path
                 if params: url+='?'+urllib.parse.urlencode(params)
                 headers={'token':self.token,'User-Agent':UA,'Accept-Language':'zh-CN'}
+                self.read_attempts.append((time.monotonic(),self.read_source,path))
                 r=http(url,headers=headers) if timeout is None else http(url,headers=headers,timeout=timeout)
                 status=r.get('status')
                 if status != 0:
@@ -334,6 +345,7 @@ class Niu:
                 if path=='/v5/scooter/list':self._observe('owners',r['data'].get('items'))
                 return r['data']
             except APIError as ex:
+                ex.endpoint=path
                 if ex.status==429 or ex.kind=='cloud_rate_limited':
                     self.read_after=time.monotonic()+1800;self.persist_auth();raise APIError('cloud_read_paused') from None
                 if ex.status==403 or ex.kind=='cloud_access_restricted':
@@ -726,6 +738,7 @@ class DashDisplayCache:
         self.pending={};self.active=set();self.errors={};self.dirty=set();self.post_control=set()
         self.next_read=0;self.selection_available=False;self.control_view={}
         self.observing_refresh=False
+        self.selection_proof=None
         self.sync_auth(load=True)
         self.sync_control()
     def binding(self):
@@ -748,7 +761,7 @@ class DashDisplayCache:
             self.generation=generation;self.expires=self.bot.niu.expires if generation else 0
             self.list_entry=None;self.default=None;self.owners=set();self.statuses={};self.mileage={}
             self.pending.clear();self.active.clear();self.errors.clear();self.dirty.clear();self.post_control.clear()
-            self.next_read=0;self.selection_available=False
+            self.next_read=0;self.selection_available=False;self.selection_proof=None
             self.bot.cache=None;self.bot.last_query=0
             if load and generation:
                 try:saved=self.bot.store.get(DASH_CACHE_KEY)
@@ -843,6 +856,7 @@ class DashDisplayCache:
         with self.cv:
             if not self.generation:raise APIError('manual_authorization_required')
             missing=self.owners-set(owned)
+            self.selection_proof=None;self.selection_available=False
             if missing or self.default!=default:
                 # Don't keep a raw Telegram snapshot after detected ownership
                 # change. Persistent entries contain only sanitized projection.
@@ -959,19 +973,25 @@ class DashDisplayCache:
             return error[0],{'error':error[1]},None
         if entry is not None:
             stale=int(time.time()*1000)-entry['cachedAt']>=DASH_CACHE_TTL_MS or target in self.dirty
-            if stale:self.schedule_locked(key)
+            backoff=max(self.bot.retry_after,self.bot.niu.read_after)-now
+            if stale and backoff<=0:self.schedule_locked(key)
             refreshing=self.refreshing_locked(key)
             data=dict(entry['payload'],cachedAt=entry['cachedAt'],cacheHit=initial_hit,refreshing=refreshing)
             if key!=DASH_CACHE_LIST:
                 mileage=cached_mileage_projection(self.mileage.get(target),int(time.time()*1000))
                 if mileage:data.update(mileage)
             retry=self.retry_delay_locked(key) if refreshing else None
+            if backoff>0:
+                data['refreshError']='upstream_retry'
+                retry=max(1,math.ceil(backoff))
             if error and now<error[2]:
                 data['refreshError']=error[1]
                 if retry is None:retry=max(1,math.ceil(error[2]-now))
             return 200,data,retry
         if error and now<error[2] and not self.refreshing_locked(key):
             return error[0],{'error':error[1]},max(1,math.ceil(error[2]-now)) if error[0] in (429,503) else None
+        backoff=max(self.bot.retry_after,self.bot.niu.read_after)-now
+        if backoff>0:return 429,{'error':'upstream_retry'},max(1,math.ceil(backoff))
         self.schedule_locked(key)
         return None
     def read(self,path):
@@ -1005,18 +1025,27 @@ class DashDisplayCache:
                        (k not in self.post_control or now>=max(self.bot.retry_after,self.bot.niu.read_after,self.errors.get(k,(0,'',0))[2]))]
             if not available:return False
             key=next((k for k in available if k in self.post_control),available[0])
+            proof=self.selection_proof if self.selection_available and key!=DASH_CACHE_LIST and key not in self.post_control else None
             self.pending.pop(key);self.post_control.discard(key);self.active.add(key)
-            self.next_read=now+15;self.selection_available=False
+            self.next_read=now+15;self.selection_available=False;self.selection_proof=None
         try:
             problem=self.bot.auth_problem()
             if problem:raise APIError(problem)
             if time.monotonic()<self.bot.retry_after:raise APIError('cloud_retry_wait')
             self.observing_refresh=True
-            items=self.bot.niu.query('/v5/scooter/list',timeout=DASH_REFRESH_READ_TIMEOUT).get('items')
-            owned,default=self.accept_owners(items)
+            # The list->selected-status UI sequence may reuse one proof from
+            # a real immediately preceding owner-list read, never disk or
+            # expired/auth-changed evidence. Control does not consult this.
+            if proof and proof[0]==self.generation and 0<=time.monotonic()-proof[1]<15:
+                owned,default=proof[2],proof[3]
+            else:
+                items=self.bot.niu.query('/v5/scooter/list',timeout=DASH_REFRESH_READ_TIMEOUT).get('items')
+                owned,default=self.accept_owners(items)
             if key==DASH_CACHE_LIST:
                 self.bot.mark_success()
-                with self.cv:self.selection_available=True
+                with self.cv:
+                    self.selection_available=True
+                    self.selection_proof=(self.generation,time.monotonic(),owned,default)
                 return True
             target=default if key==DASH_CACHE_DEFAULT else key
             if target not in owned:
@@ -1531,6 +1560,8 @@ class Bot:
             '请求暂停剩余：'+str(math.ceil(max(0,self.niu.read_after-now,self.retry_after-now)))+' 秒',
             '最近云端成功：'+local_time(self.store.get('cloud_last_success'))+'（北京时间）',
             '最近失败：'+last_failure+(' · '+READ_ENDPOINTS[failure['endpoint']] if isinstance(failure,dict) and failure.get('endpoint') in READ_ENDPOINTS else ''),
+            '过去60分钟本进程上游读取次数（不含登录/控车写入）：'+str(sum(self.niu.read_counts().values())),
+            *[f'  {source} · {READ_ENDPOINTS.get(path,path)}：{count}' for (source,path),count in sorted(self.niu.read_counts().items())],
             '云端检查：低频只读；自动密码登录关闭',
             '车辆控制：'+('现场菜单已启用（关机试验）' if any(menu_control_policy(self.store,self.niu,o) for o in self.c['owner_ids']) else '现场单次授权试验'),'本次启动：'+local_time(self.started)+'（北京时间）',
             '本页不主动请求小牛云端。'])
@@ -1767,12 +1798,15 @@ class Bot:
                 # One request from each bounded lane per iteration: actual
                 # authorization/control, one Telegram update, one UI refresh.
                 # No lane can bypass the same dispatcher/unknown receipt guard.
-                if bridge:bridge.serve_one(self)
-                poller.dispatch_one(self)
-                if bridge:bridge.refresh_one()
+                if bridge:
+                    with self.niu.read_scope('dash_control'):bridge.serve_one(self)
+                with self.niu.read_scope('telegram'):poller.dispatch_one(self)
+                if bridge:
+                    with self.niu.read_scope('dash_display'):bridge.refresh_one()
                 if time.monotonic()>=next_heartbeat:
                     next_heartbeat=time.monotonic()+15
-                    try:self.heartbeat()
+                    try:
+                        with self.niu.read_scope('heartbeat'):self.heartbeat()
                     except APIError as ex:LOG.warning('Health check failed: %s (%s)',ex.kind,ex.status or '-')
                 wake.wait(.1);wake.clear()
         finally:poller.close()
