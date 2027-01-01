@@ -136,7 +136,16 @@ class Runtime:
             time.sleep(.03)
         raise AssertionError('warm cache timeout')
     def allow_refresh(self):
-        with self.bridge.display.cv:self.bridge.display.next_read=0;self.bridge.display.selection_available=True
+        # HTTP can return the newly published projection before the worker
+        # finally clears its active marker. Wait for that initial refresh
+        # to finish; otherwise the next fixture request correctly coalesces
+        # with the previous one and never exercises the intended fault.
+        deadline=time.monotonic()+3
+        with self.bridge.display.cv:
+            while (self.bridge.display.active or self.bridge.display.pending) and time.monotonic()<deadline:
+                self.bridge.display.cv.wait(max(0,deadline-time.monotonic()))
+            if self.bridge.display.active or self.bridge.display.pending:raise AssertionError('warm refresh not drained')
+            self.bridge.display.next_read=0;self.bridge.display.selection_available=True
         self.bridge.wake.set()
     def db_meta(self,key):
         # Independent read-only test connection, never writes live dispatcher DB.
