@@ -31,8 +31,8 @@ class DashControlTest(unittest.TestCase):
         self.bot.niu.expires=time.monotonic()+3600
         self.bot.niu.read_after=0
         self.items=[{'sn_id':SN1,'isMaster':True,'sku_name':'FX 风速 幻影紫'},{'sn_id':SN2,'isMaster':True,'sku_name':'FX 风速'}]
-        self.bot.niu.query.side_effect=lambda path: {'items':self.items}
-        self.bot.niu.snapshot_for.side_effect=lambda sn,v:self.snap(sn)
+        self.bot.niu.query.side_effect=lambda path,**kwargs: {'items':self.items}
+        self.bot.niu.snapshot_for.side_effect=lambda sn,v,**kwargs:self.snap(sn)
         self.bridge=niu.DashReadBridge(READ,0,{A:CONTROL,B:CONTROL_B})
         self.policy={'binding':'config-revision','read_key':niu.dash_token_digest(READ),
             'vehicles':{A:{'key':niu.dash_token_digest(CONTROL),'actions':list(niu.DASH_ACTIONS)},B:{'key':niu.dash_token_digest(CONTROL_B),'actions':['seat']}}}
@@ -64,13 +64,13 @@ class DashControlTest(unittest.TestCase):
         self.bridge.control.capability_next=0
         self.assertEqual(self.request('capabilities',target=B)[1]['actions'],['seat'])
         self.store.set('dash_control_policy',None)
-        self.assertEqual(self.request('capabilities')[1],{'ok':True,'enabled':False,'actions':[]})
+        self.assertEqual(self.request('capabilities')[1],{'ok':True,'enabled':False,'actions':[],'stage':'capabilities'})
         self.assertEqual(self.request('prepare',{'request_id':self.rid,'action':ACTION})[0],403)
     def test_exact_vehicle_preflight_and_permission(self):
         self.assertEqual(self.request('prepare',{'request_id':self.rid,'action':ACTION},B)[0],403)
         self.assertEqual(self.request('prepare',{'request_id':self.rid,'action':'seat'},'a'*64)[0],403)
         p=self.prepare('seat',target=B)
-        self.bot.niu.snapshot_for.assert_called_with(SN2,self.items[1])
+        self.bot.niu.snapshot_for.assert_called_with(SN2,self.items[1],timeout=niu.DASH_MAX_READ_TIMEOUT)
         self.assertEqual(self.request('execute',p,target=A)[0],404)
         with patch('niu.http',return_value={'status':0}) as wire:
             code,resp,_=self.request('execute',p,target=B)
@@ -94,7 +94,7 @@ class DashControlTest(unittest.TestCase):
         for secret in (SN1,READ,CONTROL,p['challenge'],'fake-niu-token'):
             self.assertNotIn(secret,record)
     def test_acc_off_exact_command(self):
-        self.bot.niu.snapshot_for.side_effect=lambda sn,v:self.snap(sn,acc=True)
+        self.bot.niu.snapshot_for.side_effect=lambda sn,v,**kwargs:self.snap(sn,acc=True)
         p=self.prepare('acc_off')
         self.bot.niu.snapshot_for.side_effect=[self.snap(age=10,acc=True),self.snap(age=1,acc=False)]
         with patch('niu.http',return_value={'status':0}) as wire,patch('niu.time.sleep'):
@@ -117,11 +117,15 @@ class DashControlTest(unittest.TestCase):
         self.assertTrue(niu.unresolved_trial(self.store))
     def test_invalid_confirmation_refused_and_consumed_on_safety_failure(self):
         p=self.prepare()
-        with patch('niu.http') as wire:
+        with patch('niu.http') as wire,patch('niu.time.sleep'):
             self.assertEqual(self.request('execute',dict(p,confirmed=False))[0],400)
-            self.assertEqual(self.request('execute',dict(p,challenge='z'*43))[0],409)
-            self.bot.niu.snapshot_for.side_effect=lambda sn,v:self.snap(sn,age=31)
-            self.assertEqual(self.request('execute',p)[1]['error'],'control_precondition_failed')
+            bad=self.request('execute',dict(p,challenge='z'*43))[1]
+            self.assertNotIn('sent',bad);self.assertNotIn('request_id',bad)
+            self.bot.niu.snapshot_for.side_effect=lambda sn,v,**kwargs:self.snap(sn,age=31)
+            rejected=self.request('execute',p)[1]
+            self.assertEqual(rejected['error'],'control_precondition_failed')
+            self.assertFalse(rejected['sent']);self.assertEqual(rejected['request_id'],self.rid)
+            self.assertEqual(rejected['reasons'],['telemetry_stale'])
             self.assertEqual(self.request('execute',p)[1]['state'],'failed')
             wire.assert_not_called()
     def test_all_action_freshness_and_motion_guards(self):
@@ -150,7 +154,7 @@ class DashControlTest(unittest.TestCase):
         self.store.set_many([('last_trial',last)]+niu.dash_resolved_pairs(self.store,last))
         self.assertFalse(niu.unresolved_trial(self.store))
         self.store.set('last_trial',{'result':'cloud_observed'})
-        self.assertEqual(self.request('result/'+self.rid)[1],{'ok':True,'request_id':self.rid,'state':'unknown','resolved':True})
+        self.assertEqual(self.request('result/'+self.rid)[1],{'ok':True,'request_id':self.rid,'state':'unknown','resolved':True,'stage':'result'})
     def test_policy_revoked_before_send(self):
         p=self.prepare();self.store.set('dash_control_policy',None)
         with patch('niu.http') as wire:
@@ -229,7 +233,7 @@ class DashControlTest(unittest.TestCase):
             niu.atomic_write(cfg,json.dumps({'account':'fake','password':'fake','telegram_token':'123:test','owner_ids':[42],'vehicle_index':0}).encode())
             token_dir=c/'dash-control-tokens';token_dir.mkdir(mode=0o700)
             niu.atomic_write(token_dir/(A+'.token'),CONTROL.encode())
-            s=niu.Store(db);s.set('dash_control_policy',self.policy)
+            s=niu.Store(db);s.set('dash_control_policy',self.policy);s.set(niu.DASH_PREPARE_AUDIT_KEY,[{'test':'private-local-audit'}])
             s.set(niu.DASH_RECEIPT_PREFIX+self.rid,{'state':'unknown','request_id':self.rid,'vehicle':A})
             s.set('last_trial',{'result':'uncertain','dash_request_id':self.rid});s.close()
             def fake_gpg(args,**kwargs):shutil.copyfile(args[-1],args[args.index('--output')+1])
@@ -241,10 +245,113 @@ class DashControlTest(unittest.TestCase):
                 copied=root/'backup.db';copied.write_bytes(z.read('niu.db'))
             b=niu.Store(copied)
             try:
-                self.assertIsNone(b.get('dash_control_policy'))
+                self.assertIsNone(b.get('dash_control_policy'));self.assertIsNone(b.get(niu.DASH_PREPARE_AUDIT_KEY))
                 self.assertEqual(b.get(niu.DASH_RECEIPT_PREFIX+self.rid)['state'],'unknown')
                 self.assertTrue(niu.unresolved_trial(b))
             finally:b.close()
+    def test_rc71_stale_only_rechecks_existing_get_and_prepares_when_fresh(self):
+        self.bot.niu.snapshot_for.side_effect=[self.snap(age=240),self.snap(age=2)]
+        with patch('niu.http') as wire,patch('niu.time.sleep') as sleep:
+            code,p,_=self.request('prepare',{'request_id':self.rid,'action':ACTION})
+            self.assertEqual(code,200,p);self.assertEqual(p['stage'],'prepare')
+            self.assertLessEqual(p['ageSeconds'],30);self.assertGreaterEqual(p['ageSeconds'],0)
+            sleep.assert_called_once_with(3);wire.assert_not_called()
+        self.assertEqual(self.bot.niu.query.call_count,1)
+        self.assertEqual(self.bot.niu.snapshot_for.call_count,2)
+        for call in self.bot.niu.snapshot_for.call_args_list:
+            self.assertEqual(call.args[0],SN1);self.assertLessEqual(call.kwargs['timeout'],8)
+        self.assertIsNone(self.store.get('last_trial'))
+
+    def test_rc71_persistent_stale_bounded_exact_age_and_local_audit(self):
+        sample=self.snap(age=240);sample['data']['secret']='never-log-this'
+        self.bot.niu.snapshot_for.side_effect=[sample,sample,sample]
+        with patch('niu.http') as wire,patch('niu.time.sleep') as sleep:
+            code,p,_=self.request('prepare',{'request_id':self.rid,'action':ACTION})
+            self.assertEqual(code,409,p);wire.assert_not_called()
+            self.assertEqual([c.args[0] for c in sleep.call_args_list],[3,5])
+        self.assertEqual(p['stage'],'prepare');self.assertEqual(p['reasons'],['telemetry_stale'])
+        self.assertGreaterEqual(p['ageSeconds'],240);self.assertGreaterEqual(p['retryAfter'],0)
+        self.assertIs(p['sent'],False)
+        self.assertEqual(self.bot.niu.snapshot_for.call_count,3)
+        self.assertIsNone(self.store.get('last_trial'))
+        self.assertIsNone(self.store.get(niu.DASH_RECEIPT_PREFIX+self.rid))
+        audit=self.store.get(niu.DASH_PREPARE_AUDIT_KEY)
+        self.assertEqual(len(audit),1);self.assertEqual(audit[0]['reasons'],['telemetry_stale'])
+        self.assertEqual(audit[0]['ageSeconds'],p['ageSeconds']);self.assertEqual(audit[0]['stage'],'prepare')
+        raw=json.dumps(audit)
+        for secret in ('never-log-this',SN1,READ,CONTROL,self.rid):self.assertNotIn(secret,raw)
+
+    def test_rc71_combined_stale_moving_never_rechecks_and_future_is_distinct(self):
+        self.bot.niu.snapshot_for.side_effect=[self.snap(age=240,nowSpeed=20)]
+        with patch('niu.http') as wire,patch('niu.time.sleep') as sleep:
+            _,p,_=self.request('prepare',{'request_id':self.rid,'action':ACTION})
+            self.assertEqual(p['reasons'],['telemetry_stale','vehicle_moving'])
+            sleep.assert_not_called();wire.assert_not_called()
+        self.assertEqual(self.bot.niu.snapshot_for.call_count,1)
+        self.assertEqual(niu.dash_control_evidence(self.snap(age=-10),ACTION)[0],['telemetry_time_future'])
+        self.assertEqual(niu.dash_control_evidence(self.snap(infoTimestamp=None),ACTION)[0],['telemetry_time_unknown'])
+
+    def test_rc71_short_deadline_skips_recheck_and_expired_queue_is_audited(self):
+        self.bot.niu.snapshot_for.side_effect=[self.snap(age=240)]
+        with patch('niu.http') as wire,patch('niu.time.sleep') as sleep:
+            code,p,_=self.request('prepare',{'request_id':self.rid,'action':ACTION},deadline=time.monotonic()+2)
+            self.assertEqual(code,409);self.assertEqual(p['reasons'],['telemetry_stale'])
+            sleep.assert_not_called();wire.assert_not_called()
+        self.assertEqual(self.bot.niu.snapshot_for.call_count,1)
+        code,p,_=self.request('prepare',{'request_id':str(uuid.uuid4()),'action':ACTION},deadline=time.monotonic()-1)
+        self.assertEqual(code,409);self.assertEqual(p['reasons'],['preflight_deadline'])
+        self.assertEqual(self.bot.niu.snapshot_for.call_count,1)
+
+    def test_rc71_execute_final_stale_recheck_once_then_verified_acc(self):
+        p=self.prepare()
+        self.bot.niu.snapshot_for.side_effect=[self.snap(age=240),self.snap(age=10),self.snap(age=1,acc=True)]
+        with patch('niu.http',return_value={'status':0}) as wire,patch('niu.time.sleep'):
+            code,r,_=self.request('execute',p)
+            self.assertEqual(code,200,r);self.assertEqual(r['state'],'success')
+            self.assertEqual(wire.call_count,1)
+        self.assertEqual(self.request('result/'+self.rid)[1]['stage'],'result')
+
+    def test_rc71_revoked_policy_cannot_observe_old_failed_receipt(self):
+        p=self.prepare()
+        self.bot.niu.snapshot_for.side_effect=lambda sn,v,**kw:self.snap(sn,nowSpeed=3)
+        self.assertIs(self.request('execute',p)[1]['sent'],False)
+        self.store.set('dash_control_policy',None)
+        code,r,_=self.request('execute',p)
+        self.assertEqual(code,403);self.assertNotIn('sent',r);self.assertNotIn('request_id',r)
+
+    def test_rc71_prepare_audit_is_bounded_and_rate_reason_is_specific(self):
+        for _ in range(40):
+            self.request('prepare',{'invalid':'raw private value'})
+        self.assertEqual(len(self.store.get(niu.DASH_PREPARE_AUDIT_KEY)),32)
+        self.assertNotIn('raw private value',json.dumps(self.store.get(niu.DASH_PREPARE_AUDIT_KEY)))
+        self.bot.niu.query.assert_not_called()
+        self.store.set('dash_control_rate:'+A,time.time()-2)
+        code,p,_=self.request('prepare',{'request_id':self.rid,'action':ACTION})
+        self.assertEqual(code,429);self.assertEqual(p['reasons'],['rate_limited'])
+        self.assertGreater(p['retryAfter'],0);self.assertLessEqual(p['retryAfter'],28)
+        self.bot.niu.query.assert_not_called()
+
+    def test_rc71_control_decision_matches_rc7_strict_gate(self):
+        import itertools
+        for action in niu.DASH_ACTIONS:
+            for speed,acc,charging,online,lock in itertools.product((None,0,1,-1),(None,True,False),(None,True,False),(None,True,False),(None,True,False)):
+                s=self.snap(nowSpeed=speed,isAccOn=acc,isCharging=charging,isConnected=online,lockStatus=lock)
+                old=bool(niu.control_reasons(s,niu.DASH_ACTIONS[action])) or (action in ('acc_on','seat') and niu.boolean(lock,'yes','no')!='yes')
+                self.assertEqual(bool(niu.dash_control_reasons(s,action)),old)
+        for action in niu.DASH_ACTIONS:self.assertIn('telemetry_stale',niu.dash_control_reasons(self.snap(age=31,acc=action=='acc_off'),action))
+
+    def test_rc71_diagnostic_cli_is_read_only_and_redacted(self):
+        import tempfile,pathlib,io,contextlib
+        with tempfile.TemporaryDirectory() as tmp:
+            db=pathlib.Path(tmp)/'state.db';store=niu.Store(db)
+            store.set(niu.DASH_PREPARE_AUDIT_KEY,[{'at':niu.utc_now(),'stage':'prepare','action':'seat','error':'control_precondition_failed','reasons':['telemetry_stale'],'ageSeconds':123.5,'retryAfter':20,'vehicleRef':'hidden-vehicle','requestRef':'hidden-request'}])
+            store.close();before=db.read_bytes();output=io.StringIO()
+            with patch.object(niu,'DB',db),contextlib.redirect_stdout(output),patch('niu.http') as wire:
+                niu.dash_control_diagnostics_cli();wire.assert_not_called()
+            self.assertEqual(db.read_bytes(),before)
+            obj=json.loads(output.getvalue());self.assertEqual(obj['reasons'],['telemetry_stale'])
+            self.assertEqual(obj['ageSeconds'],123.5);self.assertNotIn('vehicleRef',obj);self.assertNotIn('requestRef',obj)
+
     def test_read_provenance_does_not_invent_battery_time(self):
         s=self.snap()
         s['data']['batteries']={'compartmentA':{'isConnected':True,'batteryCharging':77}}

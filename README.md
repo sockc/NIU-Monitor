@@ -1,4 +1,6 @@
-# NIU Monitor V0.3.0-RC15 MotoDash RC7 候选（只读常规服务 + 本人现场控车）
+# NIU Monitor V0.3.0-RC15.1 MotoDash RC7.1 候选（只读常规服务 + 本人现场控车）
+
+> RC7.1 前置拒绝原因与年龄诊断、有界只读复核、非 root 镜像权限、原控车授权保持的升级说明：[RC7.1 专项说明](docs/motodash-rc7.1-control-diagnostics.md)。所有控车仍要求现行安全门禁，未实车验收。
 
 > MotoDash RC7 配套候选：保持 RC6 只读桥接，新增默认关闭的独立逐车辆控车授权及两阶段现场确认。部署、私有备份、回滚和实车验收见 [MotoDash RC7 配套说明](docs/motodash-control-bridge.md)。未进行实车验收，不是正式稳定版。
 
