@@ -1,4 +1,6 @@
-# NIU Monitor V0.3.0-RC14（只读常规服务 + 现场控车候选版）
+# NIU Monitor V0.3.0-RC15 MotoDash RC7 候选（只读常规服务 + 本人现场控车）
+
+> MotoDash RC7 配套候选：保持 RC6 只读桥接，新增默认关闭的独立逐车辆控车授权及两阶段现场确认。部署、私有备份、回滚和实车验收见 [MotoDash RC7 配套说明](docs/motodash-control-bridge.md)。未进行实车验收，不是正式稳定版。
 
 在个人 VPS 上通过 Telegram 查询本人小牛车辆。无需公网入站端口，无需手机安装额外客户端。官方微信负责实时报警；Bot 不处理报警，常规服务保持只读。RC11C 增加默认关闭、由本人 VPS 终端临时授权的单次 Telegram 现场控车试验；不提供无人现场确认的远程控制。
 

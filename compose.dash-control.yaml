@@ -1,0 +1,5 @@
+# Optional, separate explicit control opt-in. Must combine with compose.dash-read.yaml.
+services:
+  niu:
+    environment:
+      NIU_DASH_CONTROL: "1"

@@ -1,0 +1,22 @@
+name: NIU-Monitor RC7 mock regression
+on:
+  push:
+    branches: [verify/motodash-rc7-control-bridge]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  unit-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify Python and shell syntax
+        run: |
+          python -m py_compile niu.py
+          bash -n scripts/upgrade-motodash-rc7.sh
+      - name: Mock-only regression (no live NIU calls)
+        run: python -m unittest discover -s tests -v
