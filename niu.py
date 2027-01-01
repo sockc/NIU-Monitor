@@ -31,7 +31,7 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-VERSION = '0.3.0-rc15.1-motodash-rc7.1'
+VERSION = '0.3.0-rc15.2-motodash-rc7.2'
 ROOT = Path(os.environ.get('NIU_ROOT', Path(__file__).resolve().parent))
 CFG = ROOT / 'config' / 'config.json'
 DATA = ROOT / 'data'
@@ -130,17 +130,25 @@ def exclusive():
 class Store:
     def __init__(self, path=None):
         self.conn = sqlite3.connect(path if path is not None else DB)
+        self.after_commit=None
         self.conn.execute('CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
         self.conn.commit()
     def get(self, key):
         row = self.conn.execute('SELECT value FROM meta WHERE key=?',(key,)).fetchone()
         return json.loads(row[0]) if row else None
+    def _committed(self,keys):
+        if self.after_commit:
+            try:self.after_commit(keys)
+            except Exception:LOG.warning('Local display view update failed')
     def set(self, key, value):
         with self.conn:
             self.conn.execute('INSERT INTO meta VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',(key,json.dumps(value,ensure_ascii=False)))
+        self._committed((key,))
     def set_many(self, pairs):
+        pairs=list(pairs)
         with self.conn:
             self.conn.executemany('INSERT INTO meta VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',[(k,json.dumps(v,ensure_ascii=False)) for k,v in pairs])
+        self._committed(tuple(k for k,_ in pairs))
     def close(self): self.conn.close()
 
 class AuthCache:
@@ -213,6 +221,7 @@ def token_response(r):
 
 class Niu:
     def __init__(self,c,auth_cache=None,allow_login=False,allow_refresh=False):
+        self.observer=None
         self.allow_login=allow_login; self.allow_refresh=allow_refresh; self.c=c; self.token=None; self.expires=0; self.next_login=0; self.read_after=0; self.auth_cache=auth_cache
         self.refresh_token=None;self.refresh_expires_at=None;self.expiry_source='legacy';self.refresh_result='unknown';self.last_refresh_at=None
         if auth_cache:
@@ -232,7 +241,12 @@ class Niu:
             if type(last) in (int,float) and 0<last<=wall+60:self.last_refresh_at=last
             read_after=saved.get('read_after')
             if type(read_after) in (int,float) and 0<read_after-wall<=1801:self.read_after=now+read_after-wall
+    def _observe(self,kind,value=None):
+        if self.observer:
+            try:self.observer(kind,value)
+            except Exception:LOG.warning('Local display cache observation failed')
     def persist_auth(self):
+        self._observe('auth')
         if self.auth_cache:
             now=time.monotonic();wall=time.time()
             self.auth_cache.save(self.token,wall+max(0,self.expires-now),wall+max(0,self.next_login-now),wall+max(0,self.read_after-now),self.refresh_token,self.refresh_expires_at,self.expiry_source,self.refresh_result,self.last_refresh_at)
@@ -264,6 +278,10 @@ class Niu:
         self.store_token(t)
         if not self.token:raise APIError('access_lifetime_unusable')
     def refresh_once(self):
+        self._observe('auth_transition',True)
+        try:return self._refresh_once()
+        finally:self._observe('auth_transition',False)
+    def _refresh_once(self):
         # Only the interactive CLI or the explicitly enabled scheduled Bot may arm this.
         if not self.allow_refresh:raise APIError('manual_refresh_required')
         self.allow_refresh=False
@@ -313,6 +331,7 @@ class Niu:
                     if 'token' in msg and any(s in msg for s in ('invalid','expir','无效','过期','失效')): raise APIError('auth_expired')
                     raise APIError('business_error')
                 if not isinstance(r.get('data'),dict): raise APIError('invalid_data')
+                if path=='/v5/scooter/list':self._observe('owners',r['data'].get('items'))
                 return r['data']
             except APIError as ex:
                 if ex.status==429 or ex.kind=='cloud_rate_limited':
@@ -338,7 +357,9 @@ class Niu:
         try:m=self.query('/v5/scooter/motor_data/index_info',{'sn':sn}) if timeout is None else self.query('/v5/scooter/motor_data/index_info',{'sn':sn},timeout=timeout)
         except APIError as ex:
             ex.endpoint='/v5/scooter/motor_data/index_info';raise
-        return {'model':v.get('sku_name'), 'name':v.get('scooter_name'),'expire_time':v.get('expire_time'),'data':m,'queried_at':dt.datetime.now(dt.timezone.utc).isoformat(),'vehicle_key':vehicle_digest(sn)}
+        result={'model':v.get('sku_name'), 'name':v.get('scooter_name'),'expire_time':v.get('expire_time'),'data':m,'queried_at':dt.datetime.now(dt.timezone.utc).isoformat(),'vehicle_key':vehicle_digest(sn)}
+        self._observe('status',result)
+        return result
     def snapshot(self):
         sn,v=self.owner_vehicle()
         return self.snapshot_for(sn,v)
@@ -612,6 +633,362 @@ def dash_status(s, token):
         'frontPressureRaw':value(m.get('front_wheel_pressure'),.000001),
         'rearPressureRaw':value(m.get('back_wheel_pressure'),.000001)}
 
+# RC7.2 display cache: HTTP threads access only immutable projected
+# snapshots and bounded queues. All NIU reads, auth and SQLite writes remain
+# on the dispatcher thread. Control safety never uses this cache.
+DASH_CACHE_KEY='dash_read_cache_v2'
+DASH_CACHE_TTL_MS=60000
+DASH_REFRESH_QUEUE_LIMIT=8
+DASH_COLD_WAIT=0.8
+DASH_REFRESH_READ_TIMEOUT=8
+DASH_CACHE_LIST='@list'
+DASH_CACHE_DEFAULT='@default'
+
+def dash_cache_timestamp(value,upper):
+    return value if type(value) is int and 0<value<=upper else None
+
+def dash_cache_status_projection(value,key,cached_at):
+    if not isinstance(value,dict) or value.get('schema')!=1 or value.get('vehicle')!=key:return None
+    if not isinstance(key,str) or not re.fullmatch(r'[a-f0-9]{64}',key):return None
+    queried=dash_cache_timestamp(value.get('queriedAt'),cached_at)
+    if queried is None:return None
+    def flag(name,source=value):
+        v=source.get(name)
+        return v if type(v) is bool else None
+    def num(name,lo=0,hi=None,source=value):
+        v=source.get(name)
+        return v if type(v) in (int,float) and math.isfinite(v) and v>=lo and (hi is None or v<=hi) else None
+    reported=dash_cache_timestamp(value.get('reportedAt'),queried)
+    battery_reported=dash_cache_timestamp(value.get('batteryReportedAt'),queried)
+    compartments={}
+    batteries=value.get('batteries')
+    for slot in ('A','B'):
+        v=batteries.get(slot) if isinstance(batteries,dict) else None
+        if not isinstance(v,dict):continue
+        connected=flag('connected',v)
+        compartments[slot]={'connected':connected,'soc':num('soc',0,100,v) if connected is True else None,
+                            'reportedAt':dash_cache_timestamp(v.get('reportedAt'),queried)}
+    return {'schema':1,'vehicle':key,'model':text_value(value.get('model')),'reportedAt':reported,
+            'vehicleReportedAt':reported,'batteryReportedAt':battery_reported,'queriedAt':queried,
+            'online':flag('online'),'acc':flag('acc'),'locked':flag('locked'),'charging':flag('charging'),
+            'batteries':compartments,'controllerSoc':num('controllerSoc',0,100),'rangeRaw':num('rangeRaw'),
+            'frontPressureRaw':num('frontPressureRaw',.000001),'rearPressureRaw':num('rearPressureRaw',.000001)}
+
+def dash_cache_owner_projection(items,token,index):
+    # A structurally ambiguous list is not proof that prior ownership was
+    # revoked. Only a complete valid list may purge missing owner entries.
+    if not isinstance(items,list) or len(items)>256:raise APIError('invalid_data')
+    owned={};default=None
+    for pos,item in enumerate(items):
+        if not isinstance(item,dict) or type(item.get('isMaster')) is not bool:raise APIError('invalid_data')
+        if item['isMaster'] is False:continue
+        sn=item.get('sn_id') or item.get('sn')
+        if not isinstance(sn,str) or not sn:raise APIError('invalid_data')
+        key=dash_vehicle_id(sn,token)
+        if key in owned:raise APIError('invalid_data')
+        owned[key]=(sn,item)
+        if pos==index:default=key
+    if len(owned)>32:raise APIError('invalid_data')
+    return owned,default
+
+class DashDisplayCache:
+    def __init__(self,bridge,bot):
+        self.bridge=bridge;self.bot=bot
+        self.cv=threading.Condition(threading.RLock())
+        self.generation=None;self.expires=0;self.auth_transition=False
+        self.list_entry=None;self.default=None;self.owners=set();self.statuses={}
+        self.pending={};self.active=set();self.errors={};self.dirty=set()
+        self.next_read=0;self.selection_available=False;self.control_view={}
+        self.observing_refresh=False
+        self.sync_auth(load=True)
+        self.sync_control()
+    def binding(self):
+        api=self.bot.niu
+        binding=getattr(api.auth_cache,'binding',None) if api.auth_cache else None
+        token=api.token
+        if not self.bridge.runtime_valid() or not isinstance(binding,str) or not isinstance(token,str) or not token or time.monotonic()>=api.expires:return None
+        # The persisted generation is opaque; no NIU token, read credential,
+        # account string, VIN, serial or raw upstream data goes into cache.
+        account=self.bot.c.get('account')
+        if not isinstance(account,str):return None
+        material=json.dumps([binding,account,token],ensure_ascii=False,separators=(',',':'))
+        return hmac.new(self.bridge.token.encode(),material.encode(),hashlib.sha256).hexdigest()
+    def sync_auth(self,load=False):
+        generation=self.binding()
+        with self.cv:
+            if not load and generation==self.generation:
+                self.expires=self.bot.niu.expires if generation else 0
+                return
+            self.generation=generation;self.expires=self.bot.niu.expires if generation else 0
+            self.list_entry=None;self.default=None;self.owners=set();self.statuses={}
+            self.pending.clear();self.active.clear();self.errors.clear();self.dirty.clear()
+            self.next_read=0;self.selection_available=False
+            self.bot.cache=None;self.bot.last_query=0
+            if load and generation:
+                try:saved=self.bot.store.get(DASH_CACHE_KEY)
+                except (sqlite3.Error,ValueError,TypeError):saved=None
+                self.load_locked(saved)
+            self.cv.notify_all()
+        # Fail closed in memory first; a stale disk generation cannot reload
+        # because it is cryptographically bound to the previous credentials.
+        self.persist()
+    def load_locked(self,saved):
+        if not isinstance(saved,dict) or saved.get('version')!=2 or saved.get('binding')!=self.generation:return
+        now=int(time.time()*1000);raw=saved.get('list')
+        if not isinstance(raw,dict):return
+        stamp=dash_cache_timestamp(raw.get('cachedAt'),now)
+        payload=raw.get('payload')
+        vehicles=payload.get('vehicles') if isinstance(payload,dict) else None
+        if stamp is None or not isinstance(vehicles,list) or len(vehicles)>32:return
+        projected=[];ids=set()
+        for v in vehicles:
+            if not isinstance(v,dict):return
+            key=v.get('vehicle')
+            if not isinstance(key,str) or not re.fullmatch(r'[a-f0-9]{64}',key) or key in ids:return
+            ids.add(key);projected.append({'vehicle':key,'model':text_value(v.get('model')),'name':text_value(v.get('name'))})
+        self.list_entry={'cachedAt':stamp,'payload':{'schema':1,'vehicles':projected}}
+        self.owners=ids
+        default=saved.get('default')
+        self.default=default if isinstance(default,str) and default in ids else None
+        statuses=saved.get('statuses')
+        if not isinstance(statuses,dict):return
+        for key,entry in statuses.items():
+            if key not in ids or not isinstance(entry,dict):continue
+            stamp=dash_cache_timestamp(entry.get('cachedAt'),now)
+            if stamp is None:continue
+            payload=dash_cache_status_projection(entry.get('payload'),key,stamp)
+            if payload is not None:self.statuses[key]={'cachedAt':stamp,'payload':payload}
+    def persist(self):
+        # Only the dispatcher calls this; release the HTTP lock before SQLite
+        # I/O, so a busy writer cannot delay cache/capability reads.
+        with self.cv:
+            generation=self.generation
+            data={'version':2,'binding':generation,'list':self.list_entry,'default':self.default,
+                  'statuses':dict(self.statuses)} if generation else None
+        try:self.bot.store.set(DASH_CACHE_KEY,data)
+        except (sqlite3.Error,ValueError,TypeError):LOG.warning('Local display cache persistence failed')
+    def sync_control(self):
+        # Called only on dispatcher and immediately after durable receipt/policy
+        # commits. Publish immutable local authorization, not an owner proof.
+        view={}
+        try:
+            blocked=unresolved_trial(self.bot.store)
+            for key,token in self.bridge.control_tokens.items():
+                actions=dash_allowed_actions(self.bot.store,self.bot.niu,key,self.bridge.token,token)
+                view[key]=(tuple(actions),blocked)
+        except Exception:
+            view={}
+        with self.cv:self.control_view=view
+    def capability(self,vehicle):
+        if not self.bridge.runtime_valid(vehicle):return 403,dash_error_payload('control_not_allowed','capabilities'),None
+        with self.cv:
+            actions,blocked=self.control_view.get(vehicle,((),True))
+            auth_ready=bool(self.generation) and time.monotonic()<self.expires
+        return 200,{'ok':True,'enabled':bool(actions),'actions':list(actions),'blocked':blocked,
+                    'stage':'capabilities','localAuthorization':True,'ownerVerified':False,'authReady':auth_ready},None
+    def observe(self,kind,value):
+        if kind=='auth_transition':
+            with self.cv:self.auth_transition=value is True;self.cv.notify_all()
+            return
+        if kind=='auth':
+            self.sync_auth();return
+        if self.observing_refresh:return
+        self.sync_auth()
+        if not self.generation:return
+        if kind=='owners':
+            try:self.accept_owners(value)
+            except APIError:pass
+        elif kind=='status':
+            self.accept_status(value)
+    def accept_owners(self,items):
+        owned,default=dash_cache_owner_projection(items,self.bridge.token,self.bot.c.get('vehicle_index',0))
+        stamp=int(time.time()*1000)
+        data={'schema':1,'vehicles':[{'vehicle':key,'model':text_value(item.get('sku_name')),'name':text_value(item.get('scooter_name'))} for key,(_,item) in owned.items()]}
+        with self.cv:
+            if not self.generation:raise APIError('manual_authorization_required')
+            missing=self.owners-set(owned)
+            if missing or self.default!=default:
+                # Don't keep a raw Telegram snapshot after detected ownership
+                # change. Persistent entries contain only sanitized projection.
+                self.bot.cache=None;self.bot.last_query=0
+            self.owners=set(owned);self.default=default
+            if default and DASH_CACHE_DEFAULT in self.pending:
+                requested=self.pending.pop(DASH_CACHE_DEFAULT)
+                if default not in self.active:self.pending.setdefault(default,requested)
+            self.list_entry={'cachedAt':stamp,'payload':data}
+            self.errors.pop(DASH_CACHE_LIST,None)
+            for key in list(self.statuses):
+                if key not in self.owners:self.statuses.pop(key,None);self.dirty.discard(key)
+            for key in missing:
+                self.errors[key]=(403,'vehicle_changed',time.monotonic()+60)
+                self.pending.pop(key,None)
+            # Error map bounded too; unknown arbitrary IDs cannot accumulate.
+            self.trim_errors_locked()
+            self.cv.notify_all()
+        self.persist()
+        return owned,default
+    def accept_status(self,s):
+        projected=dash_status(s,self.bridge.token)
+        key=projected['vehicle'];stamp=int(time.time()*1000)
+        payload=dash_cache_status_projection(projected,key,stamp)
+        if payload is None:raise APIError('invalid_data')
+        with self.cv:
+            if not self.generation or key not in self.owners:return False
+            self.statuses[key]={'cachedAt':stamp,'payload':payload}
+            self.dirty.discard(key);self.errors.pop(key,None)
+            self.pending.pop(key,None)
+            if self.default==key:
+                self.errors.pop(DASH_CACHE_DEFAULT,None);self.pending.pop(DASH_CACHE_DEFAULT,None)
+            self.cv.notify_all()
+        self.persist()
+        return True
+    def after_execute(self,vehicle,body):
+        rid=body.get('request_id') if isinstance(body,dict) else None
+        if not isinstance(rid,str) or not re.fullmatch(DASH_UUID,rid):return
+        r=dash_diagnostic_get(self.bot.store,DASH_RECEIPT_PREFIX+rid)
+        if isinstance(r,dict) and r.get('vehicle')==vehicle and r.get('state') in ('accepted','unknown'):
+            with self.cv:self.dirty.add(vehicle)
+    def trim_errors_locked(self):
+        while len(self.errors)>64:self.errors.pop(next(iter(self.errors)))
+    def entry_locked(self,key):
+        target=self.default if key==DASH_CACHE_DEFAULT else key
+        entry=self.list_entry if key==DASH_CACHE_LIST else self.statuses.get(target) if target in self.owners else None
+        # Wall-clock rollback must never present a future cache timestamp as
+        # valid/fresh. Refill from a new actual query instead.
+        return entry if entry and entry['cachedAt']<=int(time.time()*1000) else None
+    def refreshing_locked(self,key):
+        target=self.default if key==DASH_CACHE_DEFAULT else key
+        return key in self.pending or key in self.active or target in self.pending or target in self.active or (target is not None and target==self.default and (DASH_CACHE_DEFAULT in self.pending or DASH_CACHE_DEFAULT in self.active))
+    def schedule_locked(self,key):
+        if self.refreshing_locked(key):return True
+        # Alias the default to its exact previously verified target when
+        # available, so two UI routes coalesce into one physical refresh.
+        target=self.default if key==DASH_CACHE_DEFAULT and self.default else key
+        error=self.errors.get(key) or self.errors.get(target)
+        if error and time.monotonic()<error[2]:return False
+        if len(self.pending)>=DASH_REFRESH_QUEUE_LIMIT:return False
+        if target in self.pending or target in self.active:return True
+        self.pending[target]=time.monotonic()
+        self.bridge.wake.set()
+        return True
+    def retry_delay_locked(self,key):
+        target=self.default if key==DASH_CACHE_DEFAULT else key
+        if key in self.active or target in self.active or (target==self.default and DASH_CACHE_DEFAULT in self.active):return 2
+        if self.selection_available and key!=DASH_CACHE_LIST:return 2
+        return max(2,math.ceil(self.next_read-time.monotonic()))
+    def response_locked(self,key,initial_hit):
+        entry=self.entry_locked(key)
+        now=time.monotonic()
+        target=self.default if key==DASH_CACHE_DEFAULT else key
+        error=self.errors.get(key) or self.errors.get(target)
+        if error and error[0] in (401,403) and now<error[2]:
+            return error[0],{'error':error[1]},None
+        if entry is not None:
+            stale=int(time.time()*1000)-entry['cachedAt']>=DASH_CACHE_TTL_MS or target in self.dirty
+            if stale:self.schedule_locked(key)
+            refreshing=self.refreshing_locked(key)
+            data=dict(entry['payload'],cachedAt=entry['cachedAt'],cacheHit=initial_hit,refreshing=refreshing)
+            retry=self.retry_delay_locked(key) if refreshing else None
+            if error and now<error[2]:
+                data['refreshError']=error[1]
+                if retry is None:retry=max(1,math.ceil(error[2]-now))
+            return 200,data,retry
+        if error and now<error[2] and not self.refreshing_locked(key):
+            return error[0],{'error':error[1]},max(1,math.ceil(error[2]-now)) if error[0] in (429,503) else None
+        self.schedule_locked(key)
+        return None
+    def read(self,path):
+        if not self.bridge.runtime_valid():return 401,{'error':'upstream_auth'},None
+        key=DASH_CACHE_LIST if path==DASH_LIST else DASH_CACHE_DEFAULT if path==DASH_PATH else path[len(DASH_PATH)+1:]
+        with self.cv:
+            if not self.generation or time.monotonic()>=self.expires:
+                return (503,{'error':'refresh_pending'},2) if self.auth_transition else (401,{'error':'upstream_auth'},None)
+            initial=self.entry_locked(key) is not None
+            result=self.response_locked(key,initial)
+            if result:return result
+            deadline=time.monotonic()+DASH_COLD_WAIT
+            while time.monotonic()<deadline:
+                self.cv.wait(max(0,deadline-time.monotonic()))
+                if not self.generation or time.monotonic()>=self.expires:
+                    return (503,{'error':'refresh_pending'},2) if self.auth_transition else (401,{'error':'upstream_auth'},None)
+                result=self.response_locked(key,False)
+                if result:return result
+            return 503,{'error':'refresh_pending'},self.retry_delay_locked(key)
+    def refresh_one(self):
+        self.sync_auth()
+        with self.cv:
+            if not self.generation or not self.pending:return False
+            now=time.monotonic()
+            available=[k for k in self.pending if now>=self.next_read or (self.selection_available and k!=DASH_CACHE_LIST)]
+            if not available:return False
+            key=available[0];self.pending.pop(key);self.active.add(key)
+            self.next_read=now+15;self.selection_available=False
+        try:
+            problem=self.bot.auth_problem()
+            if problem:raise APIError(problem)
+            if time.monotonic()<self.bot.retry_after:raise APIError('cloud_retry_wait')
+            self.observing_refresh=True
+            items=self.bot.niu.query('/v5/scooter/list',timeout=DASH_REFRESH_READ_TIMEOUT).get('items')
+            owned,default=self.accept_owners(items)
+            if key==DASH_CACHE_LIST:
+                self.bot.mark_success()
+                with self.cv:self.selection_available=True
+                return True
+            target=default if key==DASH_CACHE_DEFAULT else key
+            if target not in owned:
+                with self.cv:
+                    self.errors[key]=(403,'vehicle_changed',time.monotonic()+60)
+                    self.trim_errors_locked()
+                self.bot.mark_success()
+                return True
+            sn,v=owned[target]
+            snap=self.bot.niu.snapshot_for(sn,v,timeout=DASH_REFRESH_READ_TIMEOUT)
+            if not isinstance(snap,dict) or snap.get('vehicle_key')!=vehicle_digest(sn):raise APIError('invalid_data')
+            if not self.accept_status(snap):raise APIError('manual_authorization_required' if not self.generation else 'invalid_data')
+            self.bot.mark_success()
+            # Sharing raw current status only in dispatcher RAM, for the
+            # configured Telegram vehicle. Raw location never enters SQLite.
+            if default==target:
+                self.bot.cache=snap;self.bot.last_query=time.monotonic()
+            return True
+        except APIError as ex:
+            # Unknown transport/rate errors preserve last-good authorized UI
+            # cache. A confirmed ownership loss or auth generation change
+            # instead removes the appropriate projection.
+            if ex.endpoint or ex.kind not in ('cloud_retry_wait','query_cooldown','cloud_read_paused'):
+                self.bot.mark_failure(ex.kind,ex.status,ex.endpoint)
+            self.sync_auth()
+            auth=ex.kind in ('manual_authorization_required','auth_expired','refresh_failed','cloud_access_restricted')
+            ownership=ex.kind in ('owner_required','vehicle_changed')
+            rate=ex.kind in ('cloud_read_paused','cloud_rate_limited','query_cooldown','cloud_retry_wait') or ex.status==429
+            code,error=(401,'upstream_auth') if auth else (403,'vehicle_changed') if ownership else (429,'upstream_retry') if rate else (503,'upstream_unavailable')
+            with self.cv:
+                if ownership:
+                    # Only explicit owner rejection can reach here. Shape/
+                    # target mismatch was classified invalid_data and retained.
+                    if key==DASH_CACHE_LIST:
+                        self.list_entry=None;self.owners.clear();self.default=None;self.statuses.clear();self.dirty.clear()
+                    else:
+                        target=self.default if key==DASH_CACHE_DEFAULT else key
+                        self.statuses.pop(target,None);self.owners.discard(target);self.dirty.discard(target)
+                        if self.list_entry:
+                            p=self.list_entry['payload']
+                            self.list_entry=dict(self.list_entry,payload=dict(p,vehicles=[v for v in p['vehicles'] if v['vehicle']!=target]))
+                        if self.default==target:self.default=None
+                if self.generation:
+                    self.errors[key]=(code,error,max(time.monotonic()+15,self.bot.retry_after,self.bot.niu.read_after))
+                    self.trim_errors_locked()
+            if ownership:self.persist()
+            return True
+        except Exception:
+            LOG.warning('Display refresh failed; preserving last verified projection')
+            with self.cv:
+                self.errors[key]=(503,'upstream_unavailable',time.monotonic()+60);self.trim_errors_locked()
+            return True
+        finally:
+            self.observing_refresh=False
+            with self.cv:self.active.discard(key);self.cv.notify_all()
+
 class DashReadBridge:
     def __init__(self,token,port,control_tokens=None):
         if not re.fullmatch(r'[A-Za-z0-9_-]{32,128}',token):raise ValueError('Dash 只读凭据格式错误')
@@ -619,7 +996,7 @@ class DashReadBridge:
         valid=isinstance(control_tokens,dict) and len(control_tokens)<=32 and all(isinstance(k,str) and re.fullmatch(r'[a-f0-9]{64}',k) and isinstance(t,str) and re.fullmatch(r'[A-Za-z0-9_-]{32,128}',t) and not hmac.compare_digest(t,token) for k,t in control_tokens.items())
         self.control_tokens=dict(control_tokens) if valid and len(set(control_tokens.values()))==len(control_tokens) else {}
         self.control=DashControlBridge(token,self.control_tokens) if self.control_tokens else None
-        self.token=token;self.port=port;self.pending=queue.Queue(maxsize=1);self.server=None;self.last=None;self.vehicle_cache={};self.list_cache=None;self.next_read=0;self.list_selection_available=False
+        self.token=token;self.port=port;self.pending=queue.Queue(maxsize=1);self.control_pending=queue.Queue(maxsize=2);self.wake=threading.Event();self.display=None;self.file_signatures={};self.control_signatures={};self.server=None;self.last=None;self.vehicle_cache={};self.list_cache=None;self.next_read=0;self.list_selection_available=False
     @classmethod
     def configured(cls):
         raw=os.environ.get('NIU_DASH_READ_PORT')
@@ -631,12 +1008,39 @@ class DashReadBridge:
         if os.environ.get('NIU_DASH_CONTROL')=='1':
             try:control_tokens=dash_control_tokens(CFG.parent/'dash-control-tokens')
             except (OSError,ValueError):LOG.warning('Dash 控车凭据缺失或无效，控车关闭；只读保留')
-        return cls(token,int(raw),control_tokens)
+        bridge=cls(token,int(raw),control_tokens)
+        # Normal service configuration is immutable until owner restart.
+        # Detect externally replaced credentials/config and fail closed.
+        bridge.file_signatures={f:bridge.file_signature(f) for f in (CFG,p) if f.exists()}
+        bridge.control_signatures={key:(CFG.parent/'dash-control-tokens'/(key+'.token'),bridge.file_signature(CFG.parent/'dash-control-tokens'/(key+'.token'))) for key in control_tokens}
+        return bridge
+    @staticmethod
+    def file_signature(path):
+        try:
+            st=path.stat()
+            return (st.st_dev,st.st_ino,st.st_mtime_ns,st.st_size,st.st_mode&0o777) if not path.is_symlink() and path.is_file() else None
+        except OSError:return None
+    def runtime_valid(self,vehicle=None):
+        if any(sig is None or self.file_signature(p)!=sig for p,sig in self.file_signatures.items()):return False
+        if vehicle in self.control_signatures:
+            p,sig=self.control_signatures[vehicle]
+            if sig is None or self.file_signature(p)!=sig:return False
+        return True
+    def bind_dispatcher(self,bot):
+        if self.display:return
+        self.display=DashDisplayCache(self,bot)
+        bot.niu.observer=self.display.observe
+        def committed(keys):
+            if any(k in ('dash_control_policy','last_trial') for k in keys):self.display.sync_control()
+        bot.store.after_commit=committed
+        if self.control:self.control.runtime_allowed=self.runtime_valid
+    def refresh_one(self):
+        return self.display.refresh_one() if self.display else False
     def start(self):
         bridge=self
         class Server(ThreadingHTTPServer):
             daemon_threads=True
-            limiter=threading.BoundedSemaphore(4)
+            limiter=threading.BoundedSemaphore(16)
             def process_request(self,request,addr):
                 if not self.limiter.acquire(False):self.shutdown_request(request);return
                 try:super().process_request(request,addr)
@@ -666,6 +1070,11 @@ class DashReadBridge:
                     rejected(401,'control_auth');return True
                 if (method=='GET')!=(operation in ('capabilities','result/'+(receipt or ''))):
                     rejected(405,'method_not_allowed');return True
+                if bridge.display and not bridge.runtime_valid(vehicle):
+                    rejected(403,'control_not_allowed');return True
+                if bridge.display and operation=='capabilities':
+                    code,body,retry=bridge.display.capability(vehicle)
+                    self.reply(code,body,retry);return True
                 payload=None
                 if method=='POST':
                     try:
@@ -683,15 +1092,20 @@ class DashReadBridge:
                 if self.control_request('GET'):return
                 if self.path!=DASH_PATH and self.path!=DASH_LIST and not re.fullmatch(DASH_PATH+r'/[a-f0-9]{64}',self.path):self.reply(404,{'error':'not_found'});return
                 expected='Bearer '+bridge.token
-                if not hmac.compare_digest(self.headers.get('Authorization',''),expected):
+                supplied=self.headers.get('Authorization','')
+                if not supplied.isascii() or not hmac.compare_digest(supplied,expected):
                     self.reply(401,{'error':'bridge_auth'});return
+                if bridge.display:
+                    code,body,retry=bridge.display.read(self.path);self.reply(code,body,retry);return
                 job=(time.monotonic()+55,queue.Queue(maxsize=1),self.path)
                 self.enqueue(job)
             def enqueue(self,job,control=False):
                 error=dash_error_payload('busy',control,retry=15) if control else {'error':'busy'}
                 if control=='prepare':error['sent']=False
-                try:bridge.pending.put_nowait(job)
+                destination=bridge.control_pending if bridge.display and control else bridge.pending
+                try:destination.put_nowait(job)
                 except queue.Full:self.reply(429,error,15);return
+                bridge.wake.set()
                 try:code,body,retry=job[1].get(timeout=56)
                 except queue.Empty:code,body,retry=503,error,15
                 self.reply(code,body,retry)
@@ -707,7 +1121,9 @@ class DashReadBridge:
         threading.Thread(target=self.server.serve_forever,daemon=True,name='niu-dash-read').start()
     def serve_one(self,bot):
         try:
-            job=self.pending.get_nowait();deadline,result=job[:2];path=job[2] if len(job)>2 else DASH_PATH
+            try:job=self.control_pending.get_nowait()
+            except queue.Empty:job=self.pending.get_nowait()
+            deadline,result=job[:2];path=job[2] if len(job)>2 else DASH_PATH
         except queue.Empty:return
         match=DASH_CONTROL_PATH.fullmatch(path)
         if time.monotonic()>=deadline:
@@ -728,6 +1144,7 @@ class DashReadBridge:
             finally:
                 if match.group(2)=='execute':
                     self.last=None;self.vehicle_cache.pop(match.group(1),None)
+                    if self.display:self.display.after_execute(match.group(1),job[3] if len(job)>3 else None)
         try:
             problem=bot.auth_problem()
             if problem:raise APIError(problem)
@@ -788,6 +1205,73 @@ class DashReadBridge:
             self.last=None;self.vehicle_cache.clear();self.list_cache=None;result.put_nowait((503,{'error':'upstream_unavailable'},60))
     def close(self):
         if self.server:self.server.shutdown();self.server.server_close()
+
+class TelegramPoller:
+    """Single long-poll transport thread, never touches Niu or SQLite.
+
+    At most one unacknowledged update enters the dispatcher. Poll offset
+    advances only after dispatcher commits the handled update. No control
+    callback is automatically replayed after an uncertain delivery.
+    """
+    def __init__(self,api,offset,wake):
+        self.api=api;self.offset=offset;self.wake=wake
+        self.pending=queue.Queue(maxsize=1);self.stop=threading.Event();self.thread=None
+    def start(self):
+        self.thread=threading.Thread(target=self.run,daemon=True,name='niu-telegram-poll')
+        self.thread.start()
+    def close(self):
+        self.stop.set();self.wake.set()
+        if self.thread:self.thread.join(timeout=.2)
+    def run(self):
+        delay=2;verified=False
+        while not self.stop.is_set():
+            try:
+                if not verified:
+                    self.api('getMe',{});verified=True
+                    LOG.info('Telegram Bot 验证成功')
+                p={'timeout':30,'allowed_updates':['message','callback_query']}
+                if self.offset is not None:p['offset']=self.offset
+                updates=self.api('getUpdates',p)
+                if not isinstance(updates,list):raise APIError('invalid_updates')
+                failed=False
+                for update in updates:
+                    if self.stop.is_set():return
+                    if not isinstance(update,dict) or type(update.get('update_id')) is not int:continue
+                    uid=update['update_id']
+                    if self.offset is not None and uid<self.offset:continue
+                    ack=queue.Queue(maxsize=1)
+                    while not self.stop.is_set():
+                        try:self.pending.put((update,ack),timeout=.1);break
+                        except queue.Full:continue
+                    if self.stop.is_set():return
+                    self.wake.set()
+                    while not self.stop.is_set():
+                        try:success,offset=ack.get(timeout=.1);break
+                        except queue.Empty:continue
+                    if self.stop.is_set():return
+                    self.offset=offset
+                    if not success:
+                        # Dispatcher did not commit this update. Do not fetch
+                        # later messages or acknowledge a discarded offset.
+                        failed=True;break
+                if failed:self.stop.wait(delay);delay=min(60,delay*2)
+                else:
+                    delay=2
+                    # Real getUpdates blocks; avoid a busy loop if Telegram
+                    # instantly returns an empty batch.
+                    if not updates:self.stop.wait(.05)
+            except APIError as ex:
+                LOG.warning('Telegram transport request failed: %s (%s)',ex.kind,ex.status or '-')
+                self.stop.wait(delay);delay=min(60,delay*2)
+            except Exception:
+                LOG.warning('Telegram transport unavailable')
+                self.stop.wait(delay);delay=min(60,delay*2)
+    def dispatch_one(self,bot):
+        try:update,ack=self.pending.get_nowait()
+        except queue.Empty:return False
+        success=bot.dispatch_telegram_update(update)
+        ack.put_nowait((success,bot.offset))
+        return True
 
 class Bot:
     def __init__(self,c,store,auth_cache=None,auto_refresh=False):
@@ -1148,43 +1632,57 @@ class Bot:
         if not isinstance(msg,dict) or not allowed(msg,self.c['owner_ids']):return
         cmd=msg.get('text','').strip().split(maxsplit=1)[0] if isinstance(msg.get('text'),str) and msg['text'].strip() else ''
         if cmd in COMMANDS:self.action(COMMANDS[cmd],msg['chat']['id'])
+    def dispatch_telegram_update(self,update):
+        uid=update['update_id']
+        if self.offset is not None and uid<self.offset:return True
+        callback=update.get('callback_query')
+        data=callback.get('data') if isinstance(callback,dict) else None
+        control=isinstance(data,str) and data.startswith('ctl:')
+        try:self.handle(update)
+        except APIError as ex:
+            if ex.kind=='control_telegram_delivery_failed' or control:
+                LOG.warning('控车消息送达不明，跳过本次 Telegram 更新，不重放；实际结果以未决记录和现场核对为准')
+            elif ex.kind=='telegram_panel_delivery_failed':
+                LOG.warning('只读面板未送达，跳过本次更新；可重新发送查询或 /trial')
+            elif ex.status in (400,403):
+                LOG.warning('Telegram 单条消息拒绝（%s），跳过该请求',ex.status)
+            else:
+                LOG.warning('Telegram update unavailable: %s (%s)',ex.kind,ex.status or '-')
+                return False
+        # A crash or SQLite failure here must not acknowledge an uncommitted
+        # offset. Existing nonce consumption and pending receipt are durable.
+        self.store.set('offset',uid+1);self.offset=uid+1
+        return True
     def run(self):
         bridge=DashReadBridge.configured()
-        if bridge:bridge.start()
+        if bridge:
+            bridge.bind_dispatcher(self)
+            bridge.start()
         try:self.run_loop(bridge)
         finally:
             if bridge:bridge.close()
-    def run_loop(self,bridge=None):
-        self.api('getMe',{})
-        LOG.info('Bot 验证成功，服务已启动；%s','现场控车菜单已启用' if any(menu_control_policy(self.store,self.niu,o) for o in self.c['owner_ids']) else '控制默认关闭，仅本地单次授权')
-        delay=2
-        while True:
-            try:
+    def run_loop(self,bridge=None,stop_event=None):
+        # This thread owns Store and *every* NIU upstream operation. Telegram
+        # getUpdates remains a 30s long poll in its own transport thread.
+        stop_event=stop_event or threading.Event()
+        wake=bridge.wake if bridge else threading.Event()
+        poller=TelegramPoller(self.api,self.offset,wake);poller.start()
+        LOG.info('NIU dispatcher started; %s','现场控车菜单已启用' if any(menu_control_policy(self.store,self.niu,o) for o in self.c['owner_ids']) else '控制默认关闭，仅本地单次授权')
+        next_heartbeat=0
+        try:
+            while not stop_event.is_set():
+                # One request from each bounded lane per iteration: actual
+                # authorization/control, one Telegram update, one UI refresh.
+                # No lane can bypass the same dispatcher/unknown receipt guard.
                 if bridge:bridge.serve_one(self)
-                self.heartbeat()
-                p={'timeout':30,'allowed_updates':['message','callback_query']}
-                if self.offset is not None:p['offset']=self.offset
-                updates=self.api('getUpdates',p)
-                if bridge:bridge.serve_one(self)
-                if not isinstance(updates,list):raise APIError('invalid_updates')
-                for update in updates:
-                    if not isinstance(update,dict) or type(update.get('update_id')) is not int:continue
-                    uid=update['update_id']
-                    if self.offset is not None and uid<self.offset:continue
-                    try:self.handle(update)
-                    except APIError as ex:
-                        if ex.kind=='control_telegram_delivery_failed':
-                            LOG.warning('控车消息送达不明，跳过本次 Telegram 更新，不重放；实际结果以未决记录和现场核对为准')
-                        elif ex.kind=='telegram_panel_delivery_failed':
-                            LOG.warning('只读面板未送达，跳过本次更新；可重新发送查询或 /trial')
-                        elif ex.status in (400,403):
-                            LOG.warning('Telegram 单条消息拒绝（%s），跳过该请求',ex.status)
-                        else:raise
-                    self.store.set('offset',uid+1); self.offset=uid+1
-                delay=2
-            except APIError as ex:
-                LOG.warning('服务请求失败：%s (%s)，稍后重试',ex.kind,ex.status or '-')
-                time.sleep(delay); delay=min(60,delay*2)
+                poller.dispatch_one(self)
+                if bridge:bridge.refresh_one()
+                if time.monotonic()>=next_heartbeat:
+                    next_heartbeat=time.monotonic()+15
+                    try:self.heartbeat()
+                    except APIError as ex:LOG.warning('Health check failed: %s (%s)',ex.kind,ex.status or '-')
+                wake.wait(.1);wake.clear()
+        finally:poller.close()
 
 # Experimental local-only trial. Never registered as a Telegram action.
 # Protocol reference: scythk/home-assistant-niu-component, custom_components/niu/api.py.
@@ -1787,8 +2285,10 @@ def dash_cooldown(previous,previous_car,now):
 class DashControlBridge:
     def __init__(self,read_token,control_tokens):
         self.read_token=read_token;self.control_tokens=dict(control_tokens)
+        self.runtime_allowed=lambda vehicle:True
         self.challenges={};self.capability_cache={};self.capability_next=0
     def actions(self,bot,vehicle):
+        if not self.runtime_allowed(vehicle):return ()
         return dash_allowed_actions(bot.store,bot.niu,vehicle,self.read_token,self.control_tokens.get(vehicle))
     def auth(self,bot):
         problem=bot.auth_problem()
@@ -2249,7 +2749,7 @@ def backup(path):
             store=Store(); copy=sqlite3.connect(src)
             try:
                 store.conn.backup(copy)
-                with copy:copy.execute("DELETE FROM meta WHERE key IN ('telegram_arm','telegram_control_policy','dash_control_policy','dash_control_prepare_failures')")
+                with copy:copy.execute("DELETE FROM meta WHERE key IN ('telegram_arm','telegram_control_policy','dash_control_policy','dash_control_prepare_failures','dash_read_cache_v2')")
             finally: copy.close();store.close()
             zpath=Path(tmp)/'backup.zip'
             with zipfile.ZipFile(zpath,'w',zipfile.ZIP_DEFLATED) as z:
@@ -2280,7 +2780,7 @@ def restore(path):
             # Host-specific status/notification deduplication must not follow migration.
             conn=sqlite3.connect(stage)
             try:
-                with conn:conn.execute("DELETE FROM meta WHERE key IN ('cloud_health','cloud_last_success','cloud_last_failure','auth_incident','refresh_notice','telegram_arm','telegram_control_policy','dash_control_policy','dash_control_prepare_failures')")
+                with conn:conn.execute("DELETE FROM meta WHERE key IN ('cloud_health','cloud_last_success','cloud_last_failure','auth_incident','refresh_notice','telegram_arm','telegram_control_policy','dash_control_policy','dash_control_prepare_failures','dash_read_cache_v2')")
             finally:conn.close()
             atomic_write(DB,stage.read_bytes())
             try:atomic_write(CFG,config)

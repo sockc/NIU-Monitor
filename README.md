@@ -1,4 +1,6 @@
-# NIU Monitor V0.3.0-RC15.1 MotoDash RC7.1 候选（只读常规服务 + 本人现场控车）
+# NIU Monitor V0.3.0-RC15.2 MotoDash RC7.2 候选（只读常规服务 + 本人现场控车）
+
+> RC7.2 把 Telegram 长轮询与只读展示分离，增加最小持久缓存、本地能力检查及有界升级：[性能与真实 VPS 只读验收说明](docs/motodash-rc7.2-performance.md)。控车仍需独立现场安全验收。
 
 > RC7.1 前置拒绝原因与年龄诊断、有界只读复核、非 root 镜像权限、原控车授权保持的升级说明：[RC7.1 专项说明](docs/motodash-rc7.1-control-diagnostics.md)。所有控车仍要求现行安全门禁，未实车验收。
 
